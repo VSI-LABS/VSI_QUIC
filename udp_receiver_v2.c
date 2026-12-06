@@ -19,7 +19,7 @@
 #define DEFAULT_PORT 8086
 #define UDP_BUF_SIZE (1024 * 1024)
 #define FILE_BUF_SZ  (256 * 1024)
-#define ACK_EVERY_N  8
+#define ACK_EVERY_N  16
 #define POLL_IDLE_MS 5
 
 typedef struct {
