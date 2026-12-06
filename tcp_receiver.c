@@ -13,8 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_PORT 8086
-#define TCP_BUF_SIZE 65536
+#define DEFAULT_PORT    8086
+#define TCP_BUF_SIZE    (256 * 1024)
+#define TCP_RCVBUF_SIZE (1024 * 1024)
 
 int main(int argc, char *argv[]) {
     if (argc < 2 || argc > 3) {
@@ -40,6 +41,11 @@ int main(int argc, char *argv[]) {
         perror("setsockopt SO_REUSEADDR failed");
         close(listen_fd);
         return 1;
+    }
+
+    int rcvbuf = TCP_RCVBUF_SIZE;
+    if (setsockopt(listen_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0) {
+        perror("setsockopt SO_RCVBUF failed");
     }
 
     struct sockaddr_in serv_addr;
@@ -76,6 +82,7 @@ int main(int argc, char *argv[]) {
         close(listen_fd);
         return 1;
     }
+    setvbuf(fp, NULL, _IOFBF, TCP_BUF_SIZE);
 
     uint8_t buf[TCP_BUF_SIZE];
     bool started = false;

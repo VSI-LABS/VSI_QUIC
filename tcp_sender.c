@@ -3,29 +3,21 @@
 #include "bench_util.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-#define TCP_BUF_SIZE 65536
-
-static int send_all(int sockfd, const uint8_t *buf, size_t len) {
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = send(sockfd, buf + total, len - total, 0);
-        if (n <= 0) {
-            return -1;
-        }
-        total += (size_t)n;
-    }
-    return 0;
-}
+#define TCP_SNDBUF_SIZE (1024 * 1024)
+#define SENDFILE_CHUNK  (1024 * 1024)
 
 int main(int argc, char *argv[]) {
     if (argc != 4) {
@@ -42,16 +34,16 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    FILE *fp = fopen(input_path, "rb");
-    if (fp == NULL) {
-        perror("fopen failed");
+    int fd = open(input_path, O_RDONLY);
+    if (fd < 0) {
+        perror("open failed");
         return 1;
     }
 
     struct stat st;
-    if (fstat(fileno(fp), &st) < 0) {
+    if (fstat(fd, &st) < 0) {
         perror("fstat failed");
-        fclose(fp);
+        close(fd);
         return 1;
     }
     size_t file_size = (size_t)st.st_size;
@@ -59,8 +51,13 @@ int main(int argc, char *argv[]) {
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) {
         perror("socket creation failed");
-        fclose(fp);
+        close(fd);
         return 1;
+    }
+
+    int sndbuf = TCP_SNDBUF_SIZE;
+    if (setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0) {
+        perror("setsockopt SO_SNDBUF failed");
     }
 
     struct sockaddr_in serv_addr;
@@ -70,7 +67,7 @@ int main(int argc, char *argv[]) {
     if (inet_pton(AF_INET, receiver_ip, &serv_addr.sin_addr) <= 0) {
         perror("invalid receiver address");
         close(sockfd);
-        fclose(fp);
+        close(fd);
         return 1;
     }
 
@@ -80,37 +77,40 @@ int main(int argc, char *argv[]) {
     if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
         perror("connect failed");
         close(sockfd);
-        fclose(fp);
+        close(fd);
         return 1;
     }
 
-    uint8_t buf[TCP_BUF_SIZE];
+    off_t offset = 0;
     size_t total_bytes = 0;
-    size_t bytes_read = 0;
     int last_pct = -1;
 
-    while ((bytes_read = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        if (send_all(sockfd, buf, bytes_read) < 0) {
-            perror("send failed");
+    while (total_bytes < file_size) {
+        size_t remaining = file_size - total_bytes;
+        size_t chunk = (remaining < SENDFILE_CHUNK) ? remaining : SENDFILE_CHUNK;
+
+        ssize_t n = sendfile(sockfd, fd, &offset, chunk);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("sendfile failed");
             close(sockfd);
-            fclose(fp);
+            close(fd);
             return 1;
         }
-        total_bytes += bytes_read;
-        print_progress("TCP", total_bytes, file_size, &last_pct);
-    }
+        if (n == 0) {
+            break;
+        }
 
-    if (ferror(fp)) {
-        perror("fread failed");
-        close(sockfd);
-        fclose(fp);
-        return 1;
+        total_bytes += (size_t)n;
+        print_progress("TCP", total_bytes, file_size, &last_pct);
     }
 
     if (shutdown(sockfd, SHUT_WR) < 0) {
         perror("shutdown failed");
         close(sockfd);
-        fclose(fp);
+        close(fd);
         return 1;
     }
 
@@ -126,7 +126,7 @@ int main(int argc, char *argv[]) {
     }
     print_summary("TCP Sender", total_bytes, elapsed_sec(t_start, t_end));
 
-    fclose(fp);
+    close(fd);
     close(sockfd);
     return 0;
 }
