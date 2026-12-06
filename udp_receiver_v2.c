@@ -29,16 +29,16 @@ typedef struct {
     uint8_t  data[MAX_PAYLOAD_V2];
 } RecvSlot;
 
-static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t expected_seq,
-                                 SackRange *ranges) {
+static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t window_size,
+                                 uint32_t expected_seq, SackRange *ranges) {
     uint8_t count = 0;
     bool in_run = false;
     uint32_t run_start = 0;
     uint32_t run_end = 0;
 
-    for (uint32_t off = 1; off < WINDOW_SIZE; off++) {
+    for (uint32_t off = 1; off < window_size; off++) {
         uint32_t s = expected_seq + off;
-        const RecvSlot *slot = &slots[s % WINDOW_SIZE];
+        const RecvSlot *slot = &slots[s % window_size];
         bool present = (slot->occupied && slot->seq == s);
 
         if (present) {
@@ -81,17 +81,30 @@ static void send_sack(int sockfd, const struct sockaddr_in *client_addr,
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "Usage: %s <output_file> [port]\n", argv[0]);
+    if (argc < 2 || argc > 5) {
+        fprintf(stderr, "Usage: %s <output_file> [port] [window_size] [ack_every_n]\n", argv[0]);
         return 1;
     }
 
     const char *output_path = argv[1];
-    int port = (argc == 3) ? atoi(argv[2]) : DEFAULT_PORT;
+    int port = (argc >= 3) ? atoi(argv[2]) : DEFAULT_PORT;
+    int win_arg = (argc >= 4) ? atoi(argv[3]) : WINDOW_SIZE;
+    int ack_arg = (argc == 5) ? atoi(argv[4]) : ACK_EVERY_N;
+
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "Invalid port: %d\n", port);
         return 1;
     }
+    if (win_arg <= 0 || win_arg > 4096) {
+        fprintf(stderr, "Invalid window_size (1..4096): %d\n", win_arg);
+        return 1;
+    }
+    if (ack_arg <= 0 || ack_arg > win_arg) {
+        fprintf(stderr, "Invalid ack_every_n (1..%d): %d\n", win_arg, ack_arg);
+        return 1;
+    }
+    uint32_t window_size = (uint32_t)win_arg;
+    uint32_t ack_every_n = (uint32_t)ack_arg;
 
     FILE *fp = fopen(output_path, "wb");
     if (fp == NULL) {
@@ -124,11 +137,16 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("Listening on UDP port %d (v2 sliding window), writing to %s\n",
-           port, output_path);
+    printf("Listening on UDP port %d (v2, window=%u, ack_every=%u), writing to %s\n",
+           port, window_size, ack_every_n, output_path);
 
-    RecvSlot slots[WINDOW_SIZE];
-    memset(slots, 0, sizeof(slots));
+    RecvSlot *slots = calloc(window_size, sizeof(RecvSlot));
+    if (slots == NULL) {
+        perror("calloc slots failed");
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
 
     uint8_t rx_buf[MAX_PACKET_V2];
     struct sockaddr_in client_addr;
@@ -157,7 +175,7 @@ int main(int argc, char *argv[]) {
         if (pr == 0) {
             if (unacked_count > 0 && have_client) {
                 SackRange ranges[MAX_SACK_RANGES];
-                uint8_t nr = build_sack_ranges(slots, expected_seq, ranges);
+                uint8_t nr = build_sack_ranges(slots, window_size, expected_seq, ranges);
                 send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
                 unacked_count = 0;
             }
@@ -198,6 +216,7 @@ int main(int argc, char *argv[]) {
                     if (pkt.payload_len > 0) {
                         if (fwrite(pkt.payload, 1, pkt.payload_len, fp) != pkt.payload_len) {
                             perror("fwrite failed");
+                            free(slots);
                             fclose(fp);
                             close(sockfd);
                             return 1;
@@ -209,13 +228,14 @@ int main(int argc, char *argv[]) {
 
                     /* Drain contiguous buffered out-of-order slots */
                     while (true) {
-                        RecvSlot *slot = &slots[expected_seq % WINDOW_SIZE];
+                        RecvSlot *slot = &slots[expected_seq % window_size];
                         if (!slot->occupied || slot->seq != expected_seq) {
                             break;
                         }
                         if (slot->len > 0) {
                             if (fwrite(slot->data, 1, slot->len, fp) != slot->len) {
                                 perror("fwrite failed");
+                                free(slots);
                                 fclose(fp);
                                 close(sockfd);
                                 return 1;
@@ -226,8 +246,8 @@ int main(int argc, char *argv[]) {
                         expected_seq++;
                         unacked_count++;
                     }
-                } else if (pkt.seq > expected_seq && pkt.seq < expected_seq + WINDOW_SIZE) {
-                    RecvSlot *slot = &slots[pkt.seq % WINDOW_SIZE];
+                } else if (pkt.seq > expected_seq && pkt.seq < expected_seq + window_size) {
+                    RecvSlot *slot = &slots[pkt.seq % window_size];
                     if (!slot->occupied || slot->seq != pkt.seq) {
                         slot->occupied = true;
                         slot->seq = pkt.seq;
@@ -241,9 +261,9 @@ int main(int argc, char *argv[]) {
                     send_sack_now = true;
                 }
 
-                if (send_sack_now || unacked_count >= ACK_EVERY_N) {
+                if (send_sack_now || unacked_count >= ack_every_n) {
                     SackRange ranges[MAX_SACK_RANGES];
-                    uint8_t nr = build_sack_ranges(slots, expected_seq, ranges);
+                    uint8_t nr = build_sack_ranges(slots, window_size, expected_seq, ranges);
                     send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
                     unacked_count = 0;
                 }
@@ -260,13 +280,14 @@ int main(int argc, char *argv[]) {
                     done = true;
                 } else {
                     SackRange ranges[MAX_SACK_RANGES];
-                    uint8_t nr = build_sack_ranges(slots, expected_seq, ranges);
+                    uint8_t nr = build_sack_ranges(slots, window_size, expected_seq, ranges);
                     send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
                 }
             }
         }
     }
 
+    free(slots);
     close(sockfd);
     return 0;
 }

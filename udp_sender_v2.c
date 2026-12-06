@@ -104,19 +104,25 @@ static int send_fin_and_wait(int sockfd, const struct sockaddr_in *serv_addr,
 }
 
 int main(int argc, char *argv[]) {
-    if (argc != 4) {
-        fprintf(stderr, "Usage: %s <receiver_ip> <port> <input_file>\n", argv[0]);
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr, "Usage: %s <receiver_ip> <port> <input_file> [window_size]\n", argv[0]);
         return 1;
     }
 
     const char *receiver_ip = argv[1];
     int port = atoi(argv[2]);
     const char *input_path = argv[3];
+    int win_arg = (argc == 5) ? atoi(argv[4]) : WINDOW_SIZE;
 
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "Invalid port: %s\n", argv[2]);
         return 1;
     }
+    if (win_arg <= 0 || win_arg > 4096) {
+        fprintf(stderr, "Invalid window_size (1..4096): %d\n", win_arg);
+        return 1;
+    }
+    uint32_t window_size = (uint32_t)win_arg;
 
     FILE *fp = fopen(input_path, "rb");
     if (fp == NULL) {
@@ -154,8 +160,15 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    SendSlot slots[WINDOW_SIZE];
-    memset(slots, 0, sizeof(slots));
+    SendSlot *slots = calloc(window_size, sizeof(SendSlot));
+    if (slots == NULL) {
+        perror("calloc slots failed");
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
+
+    printf("[UDP-v2] Window size: %u\n", window_size);
 
     uint32_t base = 0;
     uint32_t next_seq = 0;
@@ -172,8 +185,8 @@ int main(int argc, char *argv[]) {
 
     while (!eof_reached || base < next_seq) {
         /* 1. Fill sliding window */
-        while (!eof_reached && (next_seq - base) < WINDOW_SIZE) {
-            SendSlot *slot = &slots[next_seq % WINDOW_SIZE];
+        while (!eof_reached && (next_seq - base) < window_size) {
+            SendSlot *slot = &slots[next_seq % window_size];
             size_t bytes_read = fread(slot->data, 1, MAX_PAYLOAD_V2, fp);
             if (bytes_read > 0) {
                 slot->state = SLOT_IN_FLIGHT;
@@ -184,6 +197,7 @@ int main(int argc, char *argv[]) {
 
                 if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
                     perror("sendto failed");
+                    free(slots);
                     close(sockfd);
                     fclose(fp);
                     return 1;
@@ -193,6 +207,7 @@ int main(int argc, char *argv[]) {
             } else {
                 if (ferror(fp)) {
                     perror("fread failed");
+                    free(slots);
                     close(sockfd);
                     fclose(fp);
                     return 1;
@@ -202,7 +217,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* 2. Poll for incoming SACKs */
-        int timeout_ms = (eof_reached || (next_seq - base) >= WINDOW_SIZE) ? 10 : 0;
+        int timeout_ms = (eof_reached || (next_seq - base) >= window_size) ? 10 : 0;
         if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN)) {
             while (true) {
                 ssize_t n = recvfrom(sockfd, rx_buf, sizeof(rx_buf), MSG_DONTWAIT, NULL, NULL);
@@ -223,7 +238,7 @@ int main(int argc, char *argv[]) {
                 /* Cumulative ACK: advance base up to min(cum_ack, next_seq) */
                 uint32_t cum_target = (pkt.seq < next_seq) ? pkt.seq : next_seq;
                 while (base < cum_target) {
-                    SendSlot *slot = &slots[base % WINDOW_SIZE];
+                    SendSlot *slot = &slots[base % window_size];
                     if (slot->state != SLOT_EMPTY) {
                         acked_bytes += slot->len;
                         slot->state = SLOT_EMPTY;
@@ -245,7 +260,7 @@ int main(int argc, char *argv[]) {
                         end = next_seq - 1;
                     }
                     for (uint32_t s = start; s <= end; s++) {
-                        SendSlot *slot = &slots[s % WINDOW_SIZE];
+                        SendSlot *slot = &slots[s % window_size];
                         if (slot->state == SLOT_IN_FLIGHT && slot->seq == s) {
                             slot->state = SLOT_ACKED;
                         }
@@ -254,7 +269,7 @@ int main(int argc, char *argv[]) {
 
                 /* Slide base past any leading SLOT_ACKED slots */
                 while (base < next_seq) {
-                    SendSlot *slot = &slots[base % WINDOW_SIZE];
+                    SendSlot *slot = &slots[base % window_size];
                     if (slot->state != SLOT_ACKED) {
                         break;
                     }
@@ -270,17 +285,19 @@ int main(int argc, char *argv[]) {
         /* 3. Per-slot timeout retransmission */
         uint64_t t = now_ms();
         for (uint32_t s = base; s < next_seq; s++) {
-            SendSlot *slot = &slots[s % WINDOW_SIZE];
+            SendSlot *slot = &slots[s % window_size];
             if (slot->state == SLOT_IN_FLIGHT && (t - slot->sent_ms) >= RETX_TIMEOUT_MS) {
                 slot->retries++;
                 if (slot->retries > MAX_SLOT_RETRIES) {
                     fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
+                    free(slots);
                     close(sockfd);
                     fclose(fp);
                     return 1;
                 }
                 if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
                     perror("sendto retransmit failed");
+                    free(slots);
                     close(sockfd);
                     fclose(fp);
                     return 1;
@@ -291,6 +308,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (send_fin_and_wait(sockfd, &serv_addr, next_seq) < 0) {
+        free(slots);
         close(sockfd);
         fclose(fp);
         return 1;
@@ -302,6 +320,7 @@ int main(int argc, char *argv[]) {
     }
     print_summary("UDP-v2 Sender", total_bytes, elapsed_sec(t_start, t_end));
 
+    free(slots);
     fclose(fp);
     close(sockfd);
     return 0;
