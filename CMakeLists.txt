@@ -11,6 +11,7 @@ add_executable(udp_reciever
         udp_reciever.h
         protocol.c
         protocol.h
+        bench_util.h
 )
 add_executable(
         udp_sender
@@ -18,4 +19,13 @@ add_executable(
         udp_sender.h
         protocol.c
         protocol.h
+        bench_util.h
+)
+add_executable(tcp_receiver
+        tcp_receiver.c
+        bench_util.h
+)
+add_executable(tcp_sender
+        tcp_sender.c
+        bench_util.h
 )

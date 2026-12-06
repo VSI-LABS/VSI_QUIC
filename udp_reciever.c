@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "udp_reciever.h"
 #include "protocol.h"
+#include "bench_util.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -8,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DEFAULT_PORT 8086
@@ -75,6 +79,8 @@ int main(int argc, char *argv[]) {
     socklen_t len;
     uint32_t expected_seq = 0;
     size_t total_bytes = 0;
+    bool started = false;
+    struct timespec t_start = {0, 0}, t_end = {0, 0};
 
     while (true) {
         len = sizeof(client_addr);
@@ -92,6 +98,10 @@ int main(int argc, char *argv[]) {
         }
 
         if (pkt.type == PKT_DATA) {
+            if (!started) {
+                clock_gettime(CLOCK_MONOTONIC, &t_start);
+                started = true;
+            }
             if (pkt.seq == expected_seq) {
                 if (pkt.payload_len > 0) {
                     size_t written = fwrite(pkt.payload, 1, pkt.payload_len, fp);
@@ -113,8 +123,11 @@ int main(int argc, char *argv[]) {
             send_ack(sockfd, &client_addr, len, pkt.seq);
             fflush(fp);
             fclose(fp);
-            printf("Transfer complete: %u data packets, %zu bytes received\n",
-                   expected_seq, total_bytes);
+            clock_gettime(CLOCK_MONOTONIC, &t_end);
+            if (!started) {
+                t_start = t_end;
+            }
+            print_summary("UDP Receiver", total_bytes, elapsed_sec(t_start, t_end));
             break;
         }
     }

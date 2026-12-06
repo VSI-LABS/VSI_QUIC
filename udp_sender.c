@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "udp_sender.h"
 #include "protocol.h"
+#include "bench_util.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -7,7 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_RETRIES 10
@@ -101,10 +106,23 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    struct stat st;
+    if (fstat(fileno(fp), &st) < 0) {
+        perror("fstat failed");
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
+    size_t file_size = (size_t)st.st_size;
+
     uint8_t chunk[MAX_PAYLOAD];
     uint32_t seq = 0;
     size_t total_bytes = 0;
     size_t bytes_read = 0;
+    int last_pct = -1;
+
+    struct timespec t_start, t_end;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
 
     while ((bytes_read = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
         if (send_and_wait_ack(sockfd, &serv_addr, PKT_DATA, seq, chunk, bytes_read) < 0) {
@@ -114,6 +132,7 @@ int main(int argc, char *argv[]) {
         }
         total_bytes += bytes_read;
         seq++;
+        print_progress("UDP", total_bytes, file_size, &last_pct);
     }
 
     if (ferror(fp)) {
@@ -129,7 +148,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("Transfer complete: %u data packets, %zu bytes sent\n", seq, total_bytes);
+    clock_gettime(CLOCK_MONOTONIC, &t_end);
+    if (last_pct >= 0) {
+        printf("\n");
+    }
+    print_summary("UDP Sender", total_bytes, elapsed_sec(t_start, t_end));
     fclose(fp);
     close(sockfd);
     return 0;
