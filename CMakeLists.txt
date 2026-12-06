@@ -29,3 +29,15 @@ add_executable(tcp_sender
         tcp_sender.c
         bench_util.h
 )
+add_executable(udp_receiver_v2
+        udp_receiver_v2.c
+        protocol_v2.c
+        protocol_v2.h
+        bench_util.h
+)
+add_executable(udp_sender_v2
+        udp_sender_v2.c
+        protocol_v2.c
+        protocol_v2.h
+        bench_util.h
+)

@@ -1,0 +1,272 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "bench_util.h"
+#include "protocol_v2.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEFAULT_PORT 8086
+#define UDP_BUF_SIZE (1024 * 1024)
+#define FILE_BUF_SZ  (256 * 1024)
+#define ACK_EVERY_N  8
+#define POLL_IDLE_MS 5
+
+typedef struct {
+    bool     occupied;
+    uint32_t seq;
+    size_t   len;
+    uint8_t  data[MAX_PAYLOAD_V2];
+} RecvSlot;
+
+static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t expected_seq,
+                                 SackRange *ranges) {
+    uint8_t count = 0;
+    bool in_run = false;
+    uint32_t run_start = 0;
+    uint32_t run_end = 0;
+
+    for (uint32_t off = 1; off < WINDOW_SIZE; off++) {
+        uint32_t s = expected_seq + off;
+        const RecvSlot *slot = &slots[s % WINDOW_SIZE];
+        bool present = (slot->occupied && slot->seq == s);
+
+        if (present) {
+            if (!in_run) {
+                in_run = true;
+                run_start = s;
+            }
+            run_end = s;
+        } else if (in_run) {
+            if (count < MAX_SACK_RANGES) {
+                ranges[count].start = run_start;
+                ranges[count].end = run_end;
+                count++;
+            }
+            in_run = false;
+        }
+    }
+
+    if (in_run && count < MAX_SACK_RANGES) {
+        ranges[count].start = run_start;
+        ranges[count].end = run_end;
+        count++;
+    }
+    return count;
+}
+
+static void send_sack(int sockfd, const struct sockaddr_in *client_addr,
+                      socklen_t addr_len, uint32_t cum_ack,
+                      const SackRange *ranges, uint8_t num_ranges) {
+    uint8_t sack_buf[MAX_SACK_PACKET];
+    ssize_t encoded = encode_sack_v2(sack_buf, sizeof(sack_buf),
+                                     cum_ack, ranges, num_ranges);
+    if (encoded < 0) {
+        return;
+    }
+    if (sendto(sockfd, sack_buf, (size_t)encoded, 0,
+               (const struct sockaddr *)client_addr, addr_len) < 0) {
+        perror("sendto SACK failed");
+    }
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "Usage: %s <output_file> [port]\n", argv[0]);
+        return 1;
+    }
+
+    const char *output_path = argv[1];
+    int port = (argc == 3) ? atoi(argv[2]) : DEFAULT_PORT;
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr, "Invalid port: %d\n", port);
+        return 1;
+    }
+
+    FILE *fp = fopen(output_path, "wb");
+    if (fp == NULL) {
+        perror("fopen failed");
+        return 1;
+    }
+    setvbuf(fp, NULL, _IOFBF, FILE_BUF_SZ);
+
+    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sockfd < 0) {
+        perror("socket creation failed");
+        fclose(fp);
+        return 1;
+    }
+
+    int buf_sz = UDP_BUF_SIZE;
+    setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons((uint16_t)port);
+    serv_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    if (bind(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
+        perror("bind failed");
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
+
+    printf("Listening on UDP port %d (v2 sliding window), writing to %s\n",
+           port, output_path);
+
+    RecvSlot slots[WINDOW_SIZE];
+    memset(slots, 0, sizeof(slots));
+
+    uint8_t rx_buf[MAX_PACKET_V2];
+    struct sockaddr_in client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    bool have_client = false;
+
+    uint32_t expected_seq = 0;
+    uint32_t unacked_count = 0;
+    size_t total_bytes = 0;
+    bool started = false;
+    bool done = false;
+    struct timespec t_start = {0, 0}, t_end = {0, 0};
+
+    struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
+
+    while (!done) {
+        int pr = poll(&pfd, 1, POLL_IDLE_MS);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("poll failed");
+            break;
+        }
+
+        if (pr == 0) {
+            if (unacked_count > 0 && have_client) {
+                SackRange ranges[MAX_SACK_RANGES];
+                uint8_t nr = build_sack_ranges(slots, expected_seq, ranges);
+                send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
+                unacked_count = 0;
+            }
+            continue;
+        }
+
+        for (int batch = 0; batch < 16 && !done; batch++) {
+            struct sockaddr_in src_addr;
+            socklen_t src_len = sizeof(src_addr);
+            ssize_t n = recvfrom(sockfd, rx_buf, sizeof(rx_buf), MSG_DONTWAIT,
+                                 (struct sockaddr *)&src_addr, &src_len);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                perror("recvfrom failed");
+                break;
+            }
+
+            PacketV2 pkt;
+            if (decode_packet_v2(rx_buf, (size_t)n, &pkt) < 0) {
+                continue;
+            }
+
+            client_addr = src_addr;
+            client_len = src_len;
+            have_client = true;
+
+            if (pkt.type == PKT_DATA_V2) {
+                if (!started) {
+                    clock_gettime(CLOCK_MONOTONIC, &t_start);
+                    started = true;
+                }
+
+                bool send_sack_now = false;
+
+                if (pkt.seq == expected_seq) {
+                    if (pkt.payload_len > 0) {
+                        if (fwrite(pkt.payload, 1, pkt.payload_len, fp) != pkt.payload_len) {
+                            perror("fwrite failed");
+                            fclose(fp);
+                            close(sockfd);
+                            return 1;
+                        }
+                        total_bytes += pkt.payload_len;
+                    }
+                    expected_seq++;
+                    unacked_count++;
+
+                    /* Drain contiguous buffered out-of-order slots */
+                    while (true) {
+                        RecvSlot *slot = &slots[expected_seq % WINDOW_SIZE];
+                        if (!slot->occupied || slot->seq != expected_seq) {
+                            break;
+                        }
+                        if (slot->len > 0) {
+                            if (fwrite(slot->data, 1, slot->len, fp) != slot->len) {
+                                perror("fwrite failed");
+                                fclose(fp);
+                                close(sockfd);
+                                return 1;
+                            }
+                            total_bytes += slot->len;
+                        }
+                        slot->occupied = false;
+                        expected_seq++;
+                        unacked_count++;
+                    }
+                } else if (pkt.seq > expected_seq && pkt.seq < expected_seq + WINDOW_SIZE) {
+                    RecvSlot *slot = &slots[pkt.seq % WINDOW_SIZE];
+                    if (!slot->occupied || slot->seq != pkt.seq) {
+                        slot->occupied = true;
+                        slot->seq = pkt.seq;
+                        slot->len = pkt.payload_len;
+                        if (pkt.payload_len > 0) {
+                            memcpy(slot->data, pkt.payload, pkt.payload_len);
+                        }
+                    }
+                    send_sack_now = true;
+                } else if (pkt.seq < expected_seq) {
+                    send_sack_now = true;
+                }
+
+                if (send_sack_now || unacked_count >= ACK_EVERY_N) {
+                    SackRange ranges[MAX_SACK_RANGES];
+                    uint8_t nr = build_sack_ranges(slots, expected_seq, ranges);
+                    send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
+                    unacked_count = 0;
+                }
+            } else if (pkt.type == PKT_FIN_V2) {
+                if (pkt.seq == expected_seq) {
+                    fflush(fp);
+                    fclose(fp);
+                    send_sack(sockfd, &client_addr, client_len, expected_seq + 1, NULL, 0);
+                    clock_gettime(CLOCK_MONOTONIC, &t_end);
+                    if (!started) {
+                        t_start = t_end;
+                    }
+                    print_summary("UDP-v2 Receiver", total_bytes, elapsed_sec(t_start, t_end));
+                    done = true;
+                } else {
+                    SackRange ranges[MAX_SACK_RANGES];
+                    uint8_t nr = build_sack_ranges(slots, expected_seq, ranges);
+                    send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
+                }
+            }
+        }
+    }
+
+    close(sockfd);
+    return 0;
+}
