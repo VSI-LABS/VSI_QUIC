@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "bench_util.h"
 
@@ -6,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,8 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TCP_SNDBUF_SIZE (1024 * 1024)
-#define SENDFILE_CHUNK  (1024 * 1024)
+#define TCP_SNDBUF_SIZE (4 * 1024 * 1024)
+#define SENDFILE_CHUNK  (4 * 1024 * 1024)
 
 int main(int argc, char *argv[]) {
     if (argc != 4) {
@@ -39,6 +41,7 @@ int main(int argc, char *argv[]) {
         perror("open failed");
         return 1;
     }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
     struct stat st;
     if (fstat(fd, &st) < 0) {
@@ -125,6 +128,18 @@ int main(int argc, char *argv[]) {
         printf("\n");
     }
     print_summary("TCP Sender", total_bytes, elapsed_sec(t_start, t_end));
+
+#ifdef TCP_INFO
+    struct tcp_info tinfo;
+    socklen_t tinfo_len = sizeof(tinfo);
+    if (getsockopt(sockfd, IPPROTO_TCP, TCP_INFO, &tinfo, &tinfo_len) == 0) {
+        double avg_rtt_ms = (double)tinfo.tcpi_rtt / 1000.0;
+        double min_rtt_ms = avg_rtt_ms;
+        printf("[TCP Sender Stats] peak_cwnd=%.1f min_rtt=%.2fms avg_rtt=%.2fms retransmits=%u\n",
+               (double)tinfo.tcpi_snd_cwnd, min_rtt_ms, avg_rtt_ms,
+               tinfo.tcpi_total_retrans);
+    }
+#endif
 
     close(fd);
     close(sockfd);
