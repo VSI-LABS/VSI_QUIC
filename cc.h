@@ -7,8 +7,7 @@
 typedef enum {
     CC_RENO = 0,
     CC_CUBIC = 1,
-    CC_BINSEARCH = 2,
-    CC_BBR = 3
+    CC_BBR = 2
 } CcAlgo;
 
 typedef enum {
@@ -39,12 +38,6 @@ typedef struct {
     double   cubic_w_max;
     double   cubic_k;
     uint64_t cubic_epoch_start_us;
-
-    /* Binary Search (BIC-style) state */
-    double   bs_w_min;
-    double   bs_w_max;
-    bool     bs_in_search;
-    uint64_t bs_last_step_us;
 
     /* BBR state */
     BbrMode  bbr_mode;

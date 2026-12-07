@@ -142,7 +142,7 @@ int main(int argc, char *argv[]) {
     if (argc != 5 && argc != 6) {
         fprintf(stderr,
                 "Usage: %s <receiver_ip> <port> <input_file> <cc_algo> [max_window]\n"
-                "  cc_algo: newreno | cubic | binsearch | bbr\n",
+                "  cc_algo: newreno | cubic | bbr\n",
                 argv[0]);
         return 1;
     }
@@ -152,7 +152,7 @@ int main(int argc, char *argv[]) {
     const char *input_path = argv[3];
     CcAlgo algo;
     if (cc_parse_algo(argv[4], &algo) < 0) {
-        fprintf(stderr, "Unknown cc_algo '%s' (use: newreno | cubic | binsearch | bbr)\n",
+        fprintf(stderr, "Unknown cc_algo '%s' (use: newreno | cubic | bbr)\n",
                 argv[4]);
         return 1;
     }

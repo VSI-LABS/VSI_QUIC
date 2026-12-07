@@ -38,10 +38,6 @@ int cc_parse_algo(const char *name, CcAlgo *out) {
         *out = CC_CUBIC;
         return 0;
     }
-    if (strcmp(name, "binsearch") == 0) {
-        *out = CC_BINSEARCH;
-        return 0;
-    }
     if (strcmp(name, "bbr") == 0) {
         *out = CC_BBR;
         return 0;
@@ -53,7 +49,6 @@ const char *cc_algo_name(CcAlgo algo) {
     switch (algo) {
         case CC_RENO:      return "newreno";
         case CC_CUBIC:     return "cubic";
-        case CC_BINSEARCH: return "binsearch";
         case CC_BBR:       return "bbr";
         default:           return "unknown";
     }
@@ -219,22 +214,6 @@ void cc_on_ack(CongestionController *cc, uint32_t newly_acked,
             }
             break;
 
-        case CC_BINSEARCH:
-            if (!cc->bs_in_search) {
-                cc->cwnd += (double)newly_acked;
-            } else if ((now_us - cc->bs_last_step_us) >= cc->srtt_us) {
-                cc->bs_last_step_us = now_us;
-                if ((cc->bs_w_max - cc->cwnd) < 1.0) {
-                    /* Max probing once binary search converges */
-                    cc->bs_w_max = cc->cwnd + 16.0;
-                    cc->cwnd += 2.0;
-                } else {
-                    cc->bs_w_min = cc->cwnd;
-                    cc->cwnd = (cc->bs_w_min + cc->bs_w_max) / 2.0;
-                }
-            }
-            break;
-
         case CC_BBR:
             update_bbr(cc, newly_acked, rtt_us, in_flight, now_us);
             break;
@@ -270,21 +249,6 @@ void cc_on_loss(CongestionController *cc, uint32_t next_seq, uint64_t now_us) {
             cc->ssthresh = cc->cwnd;
             cc->cubic_k = cbrt((0.3 * cc->cubic_w_max) / CUBIC_C);
             cc->cubic_epoch_start_us = now_us;
-            break;
-
-        case CC_BINSEARCH:
-            if (!cc->bs_in_search) {
-                cc->bs_w_max = cc->cwnd;
-                cc->bs_w_min = clamp_cwnd(cc->cwnd * 0.5, cc->max_cwnd);
-                cc->bs_in_search = true;
-            } else {
-                if (cc->cwnd <= cc->bs_w_min + 1.0) {
-                    cc->bs_w_min = clamp_cwnd(cc->cwnd * 0.5, cc->max_cwnd);
-                }
-                cc->bs_w_max = cc->cwnd;
-            }
-            cc->cwnd = clamp_cwnd((cc->bs_w_min + cc->bs_w_max) / 2.0, cc->max_cwnd);
-            cc->bs_last_step_us = now_us;
             break;
 
         case CC_BBR:
