@@ -220,6 +220,7 @@ int main(int argc, char *argv[]) {
 
     uint32_t base = 0;
     uint32_t next_seq = 0;
+    uint32_t packets_in_flight = 0;
     bool eof_reached = false;
     size_t total_bytes = 0;
     size_t acked_bytes = 0;
@@ -237,8 +238,10 @@ int main(int argc, char *argv[]) {
         uint64_t t_now = now_us();
         uint32_t eff_win = cc_effective_window(&cc);
 
-        /* 1. Fill window up to min(cwnd, max_window), paced by cc_pacing_interval_us */
-        while (!eof_reached && (next_seq - base) < eff_win) {
+        /* 1. Fill window: respect both receive-window (next_seq - base < max_window)
+         *    and congestion-window (packets_in_flight < eff_win), paced by CC. */
+        while (!eof_reached && (next_seq - base) < max_window &&
+               packets_in_flight < eff_win) {
             t_now = now_us();
             if (t_now < next_send_us) {
                 break;
@@ -263,6 +266,7 @@ int main(int argc, char *argv[]) {
                 }
                 total_bytes += bytes_read;
                 next_seq++;
+                packets_in_flight++;
 
                 uint64_t pacing = cc_pacing_interval_us(&cc);
                 next_send_us = (t_now > next_send_us ? t_now : next_send_us) + pacing;
@@ -282,7 +286,8 @@ int main(int argc, char *argv[]) {
         /* 2. Compute poll timeout without stalling sub-ms pacing */
         int timeout_ms = 5;
         t_now = now_us();
-        if (!eof_reached && (next_seq - base) < eff_win) {
+        if (!eof_reached && (next_seq - base) < max_window &&
+            packets_in_flight < eff_win) {
             if (t_now >= next_send_us || (next_send_us - t_now) < 1000ULL) {
                 timeout_ms = 0;
             } else {
@@ -320,6 +325,9 @@ int main(int argc, char *argv[]) {
                     if (slot->state != SLOT_EMPTY) {
                         if (slot->state == SLOT_IN_FLIGHT) {
                             newly_acked++;
+                            if (packets_in_flight > 0) {
+                                packets_in_flight--;
+                            }
                             if (!slot->retransmitted && rx_now > slot->sent_us) {
                                 rtt_sample = rx_now - slot->sent_us;
                             }
@@ -352,6 +360,9 @@ int main(int argc, char *argv[]) {
                         if (slot->state == SLOT_IN_FLIGHT && slot->seq == s) {
                             slot->state = SLOT_ACKED;
                             newly_acked++;
+                            if (packets_in_flight > 0) {
+                                packets_in_flight--;
+                            }
                             if (!slot->retransmitted && rx_now > slot->sent_us) {
                                 rtt_sample = rx_now - slot->sent_us;
                             }
@@ -370,8 +381,7 @@ int main(int argc, char *argv[]) {
                     base++;
                 }
 
-                uint32_t in_flight = next_seq - base;
-                cc_on_ack(&cc, newly_acked, base, rtt_sample, in_flight, rx_now);
+                cc_on_ack(&cc, newly_acked, base, rtt_sample, packets_in_flight, rx_now);
 
                 /* SACK hole detection: retransmit gaps before first_sack_start */
                 if (first_sack_start != UINT32_MAX && first_sack_start > base) {
