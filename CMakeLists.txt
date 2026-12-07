@@ -41,3 +41,18 @@ add_executable(udp_sender_v2
         protocol_v2.h
         bench_util.h
 )
+add_executable(udp_receiver_v3
+        udp_receiver_v3.c
+        protocol_v2.c
+        protocol_v2.h
+        bench_util.h
+)
+add_executable(udp_sender_v3
+        udp_sender_v3.c
+        protocol_v2.c
+        protocol_v2.h
+        cc.c
+        cc.h
+        bench_util.h
+)
+target_link_libraries(udp_sender_v3 m)

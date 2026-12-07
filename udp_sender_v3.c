@@ -1,0 +1,476 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "bench_util.h"
+#include "cc.h"
+#include "protocol_v2.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define UDP_BUF_SIZE       (1024 * 1024)
+#define DEFAULT_MAX_WINDOW 512
+#define MAX_SLOT_RETRIES   40
+#define FIN_MAX_RETRIES    10
+#define FIN_TIMEOUT_MS     200
+
+typedef enum {
+    SLOT_EMPTY = 0,
+    SLOT_IN_FLIGHT = 1,
+    SLOT_ACKED = 2
+} SlotState;
+
+typedef struct {
+    SlotState state;
+    uint32_t  seq;
+    size_t    len;
+    uint64_t  sent_us;
+    int       retries;
+    bool      retransmitted;
+    uint8_t   data[MAX_PAYLOAD_V2];
+} SendSlot;
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);
+}
+
+static int send_slot_packet(int sockfd, const struct sockaddr_in *serv_addr,
+                            const SendSlot *slot) {
+    uint8_t tx_buf[MAX_PACKET_V2];
+    ssize_t encoded = encode_data_v2(tx_buf, sizeof(tx_buf),
+                                     slot->seq, slot->data, slot->len);
+    if (encoded < 0) {
+        return -1;
+    }
+    ssize_t sent = sendto(sockfd, tx_buf, (size_t)encoded, 0,
+                          (const struct sockaddr *)serv_addr, sizeof(*serv_addr));
+    return (sent < 0) ? -1 : 0;
+}
+
+static void print_v3_progress(const char *algo_name, size_t done, size_t total,
+                              int *last_pct, uint32_t cwnd, uint64_t srtt_us,
+                              uint64_t retx) {
+    int pct = (total > 0) ? (int)(((unsigned long long)done * 100ULL) / total) : 100;
+    if (pct > 100) {
+        pct = 100;
+    } else if (pct < 0) {
+        pct = 0;
+    }
+    if (pct == *last_pct) {
+        return;
+    }
+    *last_pct = pct;
+
+    const int width = 30;
+    int filled = (pct * width) / 100;
+    char bar[31];
+    for (int i = 0; i < width; i++) {
+        bar[i] = (i < filled) ? '#' : '.';
+    }
+    bar[width] = '\0';
+
+    double done_mb = (double)done / (1024.0 * 1024.0);
+    double total_mb = (double)total / (1024.0 * 1024.0);
+    double rtt_ms = (double)srtt_us / 1000.0;
+    printf("\r[UDP-v3:%s] [%s] %3d%% (%.2f / %.2f MB) cwnd=%u rtt=%.2fms retx=%llu   ",
+           algo_name, bar, pct, done_mb, total_mb, cwnd, rtt_ms,
+           (unsigned long long)retx);
+    fflush(stdout);
+}
+
+static int send_fin_and_wait(int sockfd, const struct sockaddr_in *serv_addr,
+                             uint32_t fin_seq) {
+    uint8_t fin_buf[HEADER_SIZE_V2];
+    ssize_t fin_len = encode_fin_v2(fin_buf, sizeof(fin_buf), fin_seq);
+    if (fin_len < 0) {
+        return -1;
+    }
+
+    struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
+    uint8_t rx_buf[MAX_PACKET_V2];
+
+    for (int attempt = 1; attempt <= FIN_MAX_RETRIES; attempt++) {
+        if (sendto(sockfd, fin_buf, (size_t)fin_len, 0,
+                   (const struct sockaddr *)serv_addr, sizeof(*serv_addr)) < 0) {
+            perror("sendto FIN failed");
+            return -1;
+        }
+
+        uint64_t deadline = now_us() + (uint64_t)FIN_TIMEOUT_MS * 1000ULL;
+        while (true) {
+            uint64_t t = now_us();
+            if (t >= deadline) {
+                break;
+            }
+            int wait_ms = (int)((deadline - t + 999ULL) / 1000ULL);
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr <= 0) {
+                break;
+            }
+            ssize_t n = recvfrom(sockfd, rx_buf, sizeof(rx_buf), MSG_DONTWAIT, NULL, NULL);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                continue;
+            }
+            PacketV2 pkt;
+            if (decode_packet_v2(rx_buf, (size_t)n, &pkt) == 0 &&
+                pkt.type == PKT_SACK_V2 && pkt.seq >= fin_seq + 1) {
+                return 0;
+            }
+        }
+    }
+
+    fprintf(stderr, "\nFailed to receive FIN ACK for seq=%u\n", fin_seq);
+    return -1;
+}
+
+int main(int argc, char *argv[]) {
+    if (argc != 5 && argc != 6) {
+        fprintf(stderr,
+                "Usage: %s <receiver_ip> <port> <input_file> <cc_algo> [max_window]\n"
+                "  cc_algo: newreno | cubic | binsearch | bbr\n",
+                argv[0]);
+        return 1;
+    }
+
+    const char *receiver_ip = argv[1];
+    int port = atoi(argv[2]);
+    const char *input_path = argv[3];
+    CcAlgo algo;
+    if (cc_parse_algo(argv[4], &algo) < 0) {
+        fprintf(stderr, "Unknown cc_algo '%s' (use: newreno | cubic | binsearch | bbr)\n",
+                argv[4]);
+        return 1;
+    }
+    int max_win_arg = (argc == 6) ? atoi(argv[5]) : DEFAULT_MAX_WINDOW;
+
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr, "Invalid port: %s\n", argv[2]);
+        return 1;
+    }
+    if (max_win_arg < 16 || max_win_arg > 4096) {
+        fprintf(stderr, "Invalid max_window (16..4096): %d\n", max_win_arg);
+        return 1;
+    }
+    uint32_t max_window = (uint32_t)max_win_arg;
+
+    FILE *fp = fopen(input_path, "rb");
+    if (fp == NULL) {
+        perror("fopen failed");
+        return 1;
+    }
+
+    struct stat st;
+    if (fstat(fileno(fp), &st) < 0) {
+        perror("fstat failed");
+        fclose(fp);
+        return 1;
+    }
+    size_t file_size = (size_t)st.st_size;
+
+    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sockfd < 0) {
+        perror("socket creation failed");
+        fclose(fp);
+        return 1;
+    }
+
+    int buf_sz = UDP_BUF_SIZE;
+    setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, receiver_ip, &serv_addr.sin_addr) <= 0) {
+        perror("invalid receiver address");
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
+
+    SendSlot *slots = calloc(max_window, sizeof(SendSlot));
+    if (slots == NULL) {
+        perror("calloc slots failed");
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
+
+    CongestionController cc;
+    uint64_t t_init = now_us();
+    cc_init(&cc, algo, max_window, t_init);
+
+    printf("[UDP-v3] CC=%s, max_window=%u\n", cc_algo_name(algo), max_window);
+
+    uint32_t base = 0;
+    uint32_t next_seq = 0;
+    bool eof_reached = false;
+    size_t total_bytes = 0;
+    size_t acked_bytes = 0;
+    uint64_t total_retx = 0;
+    int last_pct = -1;
+    uint64_t next_send_us = t_init;
+
+    struct timespec t_start, t_end;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
+
+    struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
+    uint8_t rx_buf[MAX_PACKET_V2];
+
+    while (!eof_reached || base < next_seq) {
+        uint64_t t_now = now_us();
+        uint32_t eff_win = cc_effective_window(&cc);
+
+        /* 1. Fill window up to min(cwnd, max_window), paced by cc_pacing_interval_us */
+        while (!eof_reached && (next_seq - base) < eff_win) {
+            t_now = now_us();
+            if (t_now < next_send_us) {
+                break;
+            }
+
+            SendSlot *slot = &slots[next_seq % max_window];
+            size_t bytes_read = fread(slot->data, 1, MAX_PAYLOAD_V2, fp);
+            if (bytes_read > 0) {
+                slot->state = SLOT_IN_FLIGHT;
+                slot->seq = next_seq;
+                slot->len = bytes_read;
+                slot->sent_us = t_now;
+                slot->retries = 0;
+                slot->retransmitted = false;
+
+                if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
+                    perror("sendto failed");
+                    free(slots);
+                    close(sockfd);
+                    fclose(fp);
+                    return 1;
+                }
+                total_bytes += bytes_read;
+                next_seq++;
+
+                uint64_t pacing = cc_pacing_interval_us(&cc);
+                next_send_us = (t_now > next_send_us ? t_now : next_send_us) + pacing;
+                eff_win = cc_effective_window(&cc);
+            } else {
+                if (ferror(fp)) {
+                    perror("fread failed");
+                    free(slots);
+                    close(sockfd);
+                    fclose(fp);
+                    return 1;
+                }
+                eof_reached = true;
+            }
+        }
+
+        /* 2. Compute poll timeout without stalling sub-ms pacing */
+        int timeout_ms = 5;
+        t_now = now_us();
+        if (!eof_reached && (next_seq - base) < eff_win) {
+            if (t_now >= next_send_us || (next_send_us - t_now) < 1000ULL) {
+                timeout_ms = 0;
+            } else {
+                uint64_t wait_ms = (next_send_us - t_now) / 1000ULL;
+                timeout_ms = (wait_ms < 5) ? (int)wait_ms : 5;
+            }
+        }
+
+        /* 3. Drain incoming SACKs */
+        if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN)) {
+            while (true) {
+                ssize_t n = recvfrom(sockfd, rx_buf, sizeof(rx_buf), MSG_DONTWAIT, NULL, NULL);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    perror("recvfrom failed");
+                    break;
+                }
+
+                PacketV2 pkt;
+                if (decode_packet_v2(rx_buf, (size_t)n, &pkt) < 0 ||
+                    pkt.type != PKT_SACK_V2) {
+                    continue;
+                }
+
+                uint64_t rx_now = now_us();
+                uint32_t newly_acked = 0;
+                uint64_t rtt_sample = 0;
+
+                /* Cumulative ACK */
+                uint32_t cum_target = (pkt.seq < next_seq) ? pkt.seq : next_seq;
+                while (base < cum_target) {
+                    SendSlot *slot = &slots[base % max_window];
+                    if (slot->state != SLOT_EMPTY) {
+                        if (slot->state == SLOT_IN_FLIGHT) {
+                            newly_acked++;
+                            if (!slot->retransmitted && rx_now > slot->sent_us) {
+                                rtt_sample = rx_now - slot->sent_us;
+                            }
+                        }
+                        acked_bytes += slot->len;
+                        slot->state = SLOT_EMPTY;
+                    }
+                    base++;
+                }
+
+                /* Selective ACK ranges above base */
+                uint32_t first_sack_start = UINT32_MAX;
+                for (uint8_t r = 0; r < pkt.num_ranges; r++) {
+                    uint32_t start = pkt.ranges[r].start;
+                    uint32_t end = pkt.ranges[r].end;
+                    if (start > end || next_seq == 0) {
+                        continue;
+                    }
+                    if (start < base) {
+                        start = base;
+                    }
+                    if (end >= next_seq) {
+                        end = next_seq - 1;
+                    }
+                    if (start < first_sack_start) {
+                        first_sack_start = start;
+                    }
+                    for (uint32_t s = start; s <= end; s++) {
+                        SendSlot *slot = &slots[s % max_window];
+                        if (slot->state == SLOT_IN_FLIGHT && slot->seq == s) {
+                            slot->state = SLOT_ACKED;
+                            newly_acked++;
+                            if (!slot->retransmitted && rx_now > slot->sent_us) {
+                                rtt_sample = rx_now - slot->sent_us;
+                            }
+                        }
+                    }
+                }
+
+                /* Slide base past leading SLOT_ACKED slots */
+                while (base < next_seq) {
+                    SendSlot *slot = &slots[base % max_window];
+                    if (slot->state != SLOT_ACKED) {
+                        break;
+                    }
+                    acked_bytes += slot->len;
+                    slot->state = SLOT_EMPTY;
+                    base++;
+                }
+
+                uint32_t in_flight = next_seq - base;
+                cc_on_ack(&cc, newly_acked, base, rtt_sample, in_flight, rx_now);
+
+                /* SACK hole detection: retransmit gaps before first_sack_start */
+                if (first_sack_start != UINT32_MAX && first_sack_start > base) {
+                    uint64_t hole_thresh = cc.srtt_us / 2;
+                    if (hole_thresh < 2000ULL) {
+                        hole_thresh = 2000ULL;
+                    }
+                    bool hole_lost = false;
+                    for (uint32_t s = base; s < first_sack_start; s++) {
+                        SendSlot *slot = &slots[s % max_window];
+                        if (slot->state == SLOT_IN_FLIGHT &&
+                            (rx_now - slot->sent_us) >= hole_thresh) {
+                            slot->retries++;
+                            if (slot->retries > MAX_SLOT_RETRIES) {
+                                fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
+                                free(slots);
+                                close(sockfd);
+                                fclose(fp);
+                                return 1;
+                            }
+                            if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
+                                perror("sendto hole retransmit failed");
+                                free(slots);
+                                close(sockfd);
+                                fclose(fp);
+                                return 1;
+                            }
+                            slot->sent_us = rx_now;
+                            slot->retransmitted = true;
+                            total_retx++;
+                            hole_lost = true;
+                        }
+                    }
+                    if (hole_lost) {
+                        cc_on_loss(&cc, next_seq, rx_now);
+                    }
+                }
+
+                print_v3_progress(cc_algo_name(algo), acked_bytes, file_size, &last_pct,
+                                  cc_effective_window(&cc), cc.srtt_us, total_retx);
+            }
+        }
+
+        /* 4. Adaptive RTO scan */
+        t_now = now_us();
+        bool rto_lost = false;
+        for (uint32_t s = base; s < next_seq; s++) {
+            SendSlot *slot = &slots[s % max_window];
+            if (slot->state == SLOT_IN_FLIGHT && (t_now - slot->sent_us) >= cc.rto_us) {
+                slot->retries++;
+                if (slot->retries > MAX_SLOT_RETRIES) {
+                    fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
+                    free(slots);
+                    close(sockfd);
+                    fclose(fp);
+                    return 1;
+                }
+                if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
+                    perror("sendto RTO retransmit failed");
+                    free(slots);
+                    close(sockfd);
+                    fclose(fp);
+                    return 1;
+                }
+                slot->sent_us = t_now;
+                slot->retransmitted = true;
+                total_retx++;
+                rto_lost = true;
+            }
+        }
+        if (rto_lost) {
+            cc_on_loss(&cc, next_seq, t_now);
+        }
+    }
+
+    if (send_fin_and_wait(sockfd, &serv_addr, next_seq) < 0) {
+        free(slots);
+        close(sockfd);
+        fclose(fp);
+        return 1;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t_end);
+    if (last_pct >= 0) {
+        printf("\n");
+    }
+
+    char tag[64];
+    snprintf(tag, sizeof(tag), "UDP-v3:%s Sender", cc_algo_name(algo));
+    print_summary(tag, total_bytes, elapsed_sec(t_start, t_end));
+
+    double min_rtt_ms = (cc.min_rtt_us != UINT64_MAX) ? ((double)cc.min_rtt_us / 1000.0) : 0.0;
+    double avg_rtt_ms = (double)cc.srtt_us / 1000.0;
+    printf("[UDP-v3:%s Stats] peak_cwnd=%.1f min_rtt=%.2fms avg_rtt=%.2fms retransmits=%llu\n",
+           cc_algo_name(algo), cc.peak_cwnd, min_rtt_ms, avg_rtt_ms,
+           (unsigned long long)total_retx);
+
+    free(slots);
+    fclose(fp);
+    close(sockfd);
+    return 0;
+}
