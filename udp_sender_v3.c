@@ -390,11 +390,11 @@ int main(int argc, char *argv[]) {
 
                 cc_on_ack(&cc, newly_acked, base, rtt_sample, packets_in_flight, rx_now);
 
-                /* RFC 9002 §6.1 SACK hole detection across base .. largest_acked */
+                /* SACK hole detection across base .. largest_acked (time-gated to avoid Wi-Fi OOO false loss) */
                 if (has_largest && largest_acked > base) {
-                    uint64_t time_thresh = cc.srtt_us + (cc.srtt_us / 8);
-                    if (time_thresh < 1000ULL) {
-                        time_thresh = 1000ULL;
+                    uint64_t first_thresh = cc.srtt_us / 2;
+                    if (first_thresh < 2000ULL) {
+                        first_thresh = 2000ULL;
                     }
                     uint64_t retry_thresh = cc.srtt_us + (cc.srtt_us / 4);
                     if (retry_thresh < 10000ULL) {
@@ -407,17 +407,8 @@ int main(int argc, char *argv[]) {
                         if (slot->state != SLOT_IN_FLIGHT) {
                             continue;
                         }
-                        bool trigger = false;
-                        if (!slot->retransmitted) {
-                            if ((largest_acked - s) >= 3 ||
-                                (rx_now - slot->sent_us) >= time_thresh) {
-                                trigger = true;
-                            }
-                        } else if ((rx_now - slot->sent_us) >= retry_thresh) {
-                            trigger = true;
-                        }
-
-                        if (trigger) {
+                        uint64_t thresh = slot->retransmitted ? retry_thresh : first_thresh;
+                        if ((rx_now - slot->sent_us) >= thresh) {
                             slot->retries++;
                             if (slot->retries > MAX_SLOT_RETRIES) {
                                 fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);

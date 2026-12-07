@@ -214,11 +214,6 @@ void cc_on_ack(CongestionController *cc, uint32_t newly_acked,
         return;
     }
 
-    /* RFC 5681 / RFC 9438 / RFC 9002: do not grow cwnd during loss recovery */
-    if (cc->algo != CC_BBR && cc->in_recovery) {
-        return;
-    }
-
     switch (cc->algo) {
         case CC_RENO:
             if (cc->cwnd < cc->ssthresh) {
@@ -234,28 +229,14 @@ void cc_on_ack(CongestionController *cc, uint32_t newly_acked,
             } else {
                 if (cc->cubic_epoch_start_us == 0) {
                     cc->cubic_epoch_start_us = now_us;
-                    if (cc->cubic_w_max <= cc->cwnd) {
-                        cc->cubic_w_max = cc->cwnd;
-                        cc->cubic_k = 0.0;
-                    } else {
-                        cc->cubic_k = cbrt((cc->cubic_w_max - cc->cwnd) / CUBIC_C);
-                    }
+                    cc->cubic_w_max = cc->cwnd;
+                    cc->cubic_k = 0.0;
                 }
-                double srtt_sec = (double)cc->srtt_us / 1e6;
                 double t = (double)(now_us - cc->cubic_epoch_start_us) / 1e6;
-                double dt = (t + srtt_sec) - cc->cubic_k;
-                double w_target = CUBIC_C * dt * dt * dt + cc->cubic_w_max;
-
-                double cubic_inc = 0.0;
-                if (w_target > cc->cwnd) {
-                    cubic_inc = ((w_target - cc->cwnd) / cc->cwnd) * (double)newly_acked;
-                    if (cubic_inc > 0.5 * (double)newly_acked) {
-                        cubic_inc = 0.5 * (double)newly_acked;
-                    }
-                }
-                /* RFC 9438 TCP-friendly term: 3*(1-0.7)/(1+0.7) = 0.5294 */
-                double reno_inc = (0.5294 * (double)newly_acked) / cc->cwnd;
-                cc->cwnd += fmax(cubic_inc, reno_inc);
+                double dt = t - cc->cubic_k;
+                double w_cubic = CUBIC_C * dt * dt * dt + cc->cubic_w_max;
+                double reno_est = cc->cwnd + ((double)newly_acked / cc->cwnd);
+                cc->cwnd = fmax(w_cubic, reno_est);
             }
             break;
 
@@ -292,7 +273,8 @@ void cc_on_loss(CongestionController *cc, uint32_t next_seq, uint64_t now_us) {
             cc->cubic_w_max = cc->cwnd;
             cc->cwnd = clamp_cwnd(cc->cwnd * 0.7, cc->max_cwnd);
             cc->ssthresh = cc->cwnd;
-            cc->cubic_epoch_start_us = 0; /* Starts on first post-recovery ACK */
+            cc->cubic_k = cbrt((0.3 * cc->cubic_w_max) / CUBIC_C);
+            cc->cubic_epoch_start_us = now_us;
             break;
 
         case CC_BBR:
