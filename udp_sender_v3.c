@@ -385,15 +385,20 @@ int main(int argc, char *argv[]) {
 
                 /* SACK hole detection: retransmit gaps before first_sack_start */
                 if (first_sack_start != UINT32_MAX && first_sack_start > base) {
-                    uint64_t hole_thresh = cc.srtt_us / 2;
-                    if (hole_thresh < 2000ULL) {
-                        hole_thresh = 2000ULL;
+                    uint64_t first_thresh = cc.srtt_us / 2;
+                    if (first_thresh < 2000ULL) {
+                        first_thresh = 2000ULL;
+                    }
+                    uint64_t retry_thresh = cc.srtt_us + (cc.srtt_us / 4);
+                    if (retry_thresh < 10000ULL) {
+                        retry_thresh = 10000ULL;
                     }
                     bool hole_lost = false;
                     for (uint32_t s = base; s < first_sack_start; s++) {
                         SendSlot *slot = &slots[s % max_window];
+                        uint64_t thresh = slot->retransmitted ? retry_thresh : first_thresh;
                         if (slot->state == SLOT_IN_FLIGHT &&
-                            (rx_now - slot->sent_us) >= hole_thresh) {
+                            (rx_now - slot->sent_us) >= thresh) {
                             slot->retries++;
                             if (slot->retries > MAX_SLOT_RETRIES) {
                                 fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
