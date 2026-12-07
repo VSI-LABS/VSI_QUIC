@@ -22,6 +22,13 @@
 #define UDP_BUF_SIZE       (1024 * 1024)
 #define FILE_BUF_SZ        (256 * 1024)
 #define POLL_IDLE_MS       5
+#define IDLE_ABORT_US      20000000ULL
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);
+}
 
 typedef struct {
     bool     occupied;
@@ -122,6 +129,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    int reuse = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
     int buf_sz = UDP_BUF_SIZE;
     setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
     setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
@@ -157,9 +167,11 @@ int main(int argc, char *argv[]) {
 
     uint32_t expected_seq = 0;
     uint32_t unacked_count = 0;
+    uint32_t ooo_count = 0;
     size_t total_bytes = 0;
     bool started = false;
     bool done = false;
+    uint64_t last_rx_us = 0;
     struct timespec t_start = {0, 0}, t_end = {0, 0};
 
     struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
@@ -180,6 +192,13 @@ int main(int argc, char *argv[]) {
                 uint8_t nr = build_sack_ranges(slots, max_window, expected_seq, ranges);
                 send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
                 unacked_count = 0;
+            }
+            if (started && (now_us() - last_rx_us) >= IDLE_ABORT_US) {
+                fprintf(stderr, "Receiver idle timeout after 20s; aborting transfer\n");
+                free(slots);
+                fclose(fp);
+                close(sockfd);
+                return 1;
             }
             continue;
         }
@@ -205,6 +224,7 @@ int main(int argc, char *argv[]) {
             client_addr = src_addr;
             client_len = src_len;
             have_client = true;
+            last_rx_us = now_us();
 
             if (pkt.type == PKT_DATA_V2) {
                 if (!started) {
@@ -227,6 +247,7 @@ int main(int argc, char *argv[]) {
                     }
                     expected_seq++;
                     unacked_count++;
+                    ooo_count = 0;
 
                     while (true) {
                         RecvSlot *slot = &slots[expected_seq % max_window];
@@ -257,7 +278,10 @@ int main(int argc, char *argv[]) {
                             memcpy(slot->data, pkt.payload, pkt.payload_len);
                         }
                     }
-                    send_sack_now = true;
+                    ooo_count++;
+                    if (ooo_count <= 3 || (ooo_count % 4) == 0) {
+                        send_sack_now = true;
+                    }
                 } else if (pkt.seq < expected_seq) {
                     send_sack_now = true;
                 }
@@ -272,7 +296,14 @@ int main(int argc, char *argv[]) {
                 if (pkt.seq == expected_seq) {
                     fflush(fp);
                     fclose(fp);
-                    send_sack(sockfd, &client_addr, client_len, expected_seq + 1, NULL, 0);
+                    /* Send 3 FIN-ACKs spaced 2ms apart so a single drop doesn't fail sender */
+                    struct timespec ts_gap = {0, 2000000L};
+                    for (int k = 0; k < 3; k++) {
+                        send_sack(sockfd, &client_addr, client_len, expected_seq + 1, NULL, 0);
+                        if (k < 2) {
+                            nanosleep(&ts_gap, NULL);
+                        }
+                    }
                     clock_gettime(CLOCK_MONOTONIC, &t_end);
                     if (!started) {
                         t_start = t_end;

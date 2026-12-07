@@ -25,9 +25,13 @@ typedef struct {
     double   peak_cwnd;
 
     /* RTT estimation (microseconds) */
+    bool     has_rtt;
     uint64_t srtt_us;
+    uint64_t rttvar_us;
     uint64_t min_rtt_us;
     uint64_t rto_us;
+    uint64_t rtt_sum_us;
+    uint64_t rtt_samples;
 
     /* Loss-recovery guard: at most one backoff per RTT */
     bool     in_recovery;
@@ -53,6 +57,11 @@ typedef struct {
     double   bbr_full_bw;
     int      bbr_full_bw_rounds;
     uint64_t bbr_probe_rtt_done_us;
+
+    /* BBR ACK-aggregation compensation (extra_acked) */
+    uint32_t extra_acked_samples[10];
+    int      extra_acked_idx;
+    uint32_t extra_acked;
 } CongestionController;
 
 int         cc_parse_algo(const char *name, CcAlgo *out);
@@ -65,5 +74,6 @@ void     cc_on_ack(CongestionController *cc, uint32_t newly_acked,
 void     cc_on_loss(CongestionController *cc, uint32_t next_seq, uint64_t now_us);
 uint64_t cc_pacing_interval_us(const CongestionController *cc);
 uint32_t cc_effective_window(const CongestionController *cc);
+double   cc_avg_rtt_ms(const CongestionController *cc);
 
 #endif // CC_H

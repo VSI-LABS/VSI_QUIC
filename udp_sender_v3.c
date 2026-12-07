@@ -21,6 +21,8 @@
 #define UDP_BUF_SIZE       (1024 * 1024)
 #define DEFAULT_MAX_WINDOW 512
 #define MAX_SLOT_RETRIES   40
+#define MAX_RETX_PER_PASS  8
+#define RTO_SCAN_INTERVAL  2000
 #define FIN_MAX_RETRIES    10
 #define FIN_TIMEOUT_MS     200
 
@@ -227,6 +229,7 @@ int main(int argc, char *argv[]) {
     uint64_t total_retx = 0;
     int last_pct = -1;
     uint64_t next_send_us = t_init;
+    uint64_t last_rto_scan_us = t_init;
 
     struct timespec t_start, t_end;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
@@ -319,6 +322,8 @@ int main(int argc, char *argv[]) {
                 uint64_t rtt_sample = 0;
 
                 /* Cumulative ACK */
+                uint32_t largest_acked = 0;
+                bool has_largest = false;
                 uint32_t cum_target = (pkt.seq < next_seq) ? pkt.seq : next_seq;
                 while (base < cum_target) {
                     SendSlot *slot = &slots[base % max_window];
@@ -335,15 +340,16 @@ int main(int argc, char *argv[]) {
                         acked_bytes += slot->len;
                         slot->state = SLOT_EMPTY;
                     }
+                    largest_acked = base;
+                    has_largest = true;
                     base++;
                 }
 
                 /* Selective ACK ranges above base */
-                uint32_t first_sack_start = UINT32_MAX;
                 for (uint8_t r = 0; r < pkt.num_ranges; r++) {
                     uint32_t start = pkt.ranges[r].start;
                     uint32_t end = pkt.ranges[r].end;
-                    if (start > end || next_seq == 0) {
+                    if (start > end || next_seq == 0 || end < base) {
                         continue;
                     }
                     if (start < base) {
@@ -352,8 +358,9 @@ int main(int argc, char *argv[]) {
                     if (end >= next_seq) {
                         end = next_seq - 1;
                     }
-                    if (start < first_sack_start) {
-                        first_sack_start = start;
+                    if (!has_largest || end > largest_acked) {
+                        largest_acked = end;
+                        has_largest = true;
                     }
                     for (uint32_t s = start; s <= end; s++) {
                         SendSlot *slot = &slots[s % max_window];
@@ -383,22 +390,34 @@ int main(int argc, char *argv[]) {
 
                 cc_on_ack(&cc, newly_acked, base, rtt_sample, packets_in_flight, rx_now);
 
-                /* SACK hole detection: retransmit gaps before first_sack_start */
-                if (first_sack_start != UINT32_MAX && first_sack_start > base) {
-                    uint64_t first_thresh = cc.srtt_us / 2;
-                    if (first_thresh < 2000ULL) {
-                        first_thresh = 2000ULL;
+                /* RFC 9002 §6.1 SACK hole detection across base .. largest_acked */
+                if (has_largest && largest_acked > base) {
+                    uint64_t time_thresh = cc.srtt_us + (cc.srtt_us / 8);
+                    if (time_thresh < 1000ULL) {
+                        time_thresh = 1000ULL;
                     }
                     uint64_t retry_thresh = cc.srtt_us + (cc.srtt_us / 4);
                     if (retry_thresh < 10000ULL) {
                         retry_thresh = 10000ULL;
                     }
                     bool hole_lost = false;
-                    for (uint32_t s = base; s < first_sack_start; s++) {
+                    int retx_count = 0;
+                    for (uint32_t s = base; s < largest_acked && retx_count < MAX_RETX_PER_PASS; s++) {
                         SendSlot *slot = &slots[s % max_window];
-                        uint64_t thresh = slot->retransmitted ? retry_thresh : first_thresh;
-                        if (slot->state == SLOT_IN_FLIGHT &&
-                            (rx_now - slot->sent_us) >= thresh) {
+                        if (slot->state != SLOT_IN_FLIGHT) {
+                            continue;
+                        }
+                        bool trigger = false;
+                        if (!slot->retransmitted) {
+                            if ((largest_acked - s) >= 3 ||
+                                (rx_now - slot->sent_us) >= time_thresh) {
+                                trigger = true;
+                            }
+                        } else if ((rx_now - slot->sent_us) >= retry_thresh) {
+                            trigger = true;
+                        }
+
+                        if (trigger) {
                             slot->retries++;
                             if (slot->retries > MAX_SLOT_RETRIES) {
                                 fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
@@ -417,6 +436,7 @@ int main(int argc, char *argv[]) {
                             slot->sent_us = rx_now;
                             slot->retransmitted = true;
                             total_retx++;
+                            retx_count++;
                             hole_lost = true;
                         }
                     }
@@ -430,35 +450,40 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* 4. Adaptive RTO scan */
+        /* 4. Adaptive RTO scan (gated to at most once every RTO_SCAN_INTERVAL us) */
         t_now = now_us();
-        bool rto_lost = false;
-        for (uint32_t s = base; s < next_seq; s++) {
-            SendSlot *slot = &slots[s % max_window];
-            if (slot->state == SLOT_IN_FLIGHT && (t_now - slot->sent_us) >= cc.rto_us) {
-                slot->retries++;
-                if (slot->retries > MAX_SLOT_RETRIES) {
-                    fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
-                    free(slots);
-                    close(sockfd);
-                    fclose(fp);
-                    return 1;
+        if ((t_now - last_rto_scan_us) >= RTO_SCAN_INTERVAL) {
+            last_rto_scan_us = t_now;
+            bool rto_lost = false;
+            int retx_count = 0;
+            for (uint32_t s = base; s < next_seq && retx_count < MAX_RETX_PER_PASS; s++) {
+                SendSlot *slot = &slots[s % max_window];
+                if (slot->state == SLOT_IN_FLIGHT && (t_now - slot->sent_us) >= cc.rto_us) {
+                    slot->retries++;
+                    if (slot->retries > MAX_SLOT_RETRIES) {
+                        fprintf(stderr, "\nMax retries exceeded for seq=%u\n", slot->seq);
+                        free(slots);
+                        close(sockfd);
+                        fclose(fp);
+                        return 1;
+                    }
+                    if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
+                        perror("sendto RTO retransmit failed");
+                        free(slots);
+                        close(sockfd);
+                        fclose(fp);
+                        return 1;
+                    }
+                    slot->sent_us = t_now;
+                    slot->retransmitted = true;
+                    total_retx++;
+                    retx_count++;
+                    rto_lost = true;
                 }
-                if (send_slot_packet(sockfd, &serv_addr, slot) < 0) {
-                    perror("sendto RTO retransmit failed");
-                    free(slots);
-                    close(sockfd);
-                    fclose(fp);
-                    return 1;
-                }
-                slot->sent_us = t_now;
-                slot->retransmitted = true;
-                total_retx++;
-                rto_lost = true;
             }
-        }
-        if (rto_lost) {
-            cc_on_loss(&cc, next_seq, t_now);
+            if (rto_lost) {
+                cc_on_loss(&cc, next_seq, t_now);
+            }
         }
     }
 
@@ -479,7 +504,7 @@ int main(int argc, char *argv[]) {
     print_summary(tag, total_bytes, elapsed_sec(t_start, t_end));
 
     double min_rtt_ms = (cc.min_rtt_us != UINT64_MAX) ? ((double)cc.min_rtt_us / 1000.0) : 0.0;
-    double avg_rtt_ms = (double)cc.srtt_us / 1000.0;
+    double avg_rtt_ms = cc_avg_rtt_ms(&cc);
     printf("[UDP-v3:%s Stats] peak_cwnd=%.1f min_rtt=%.2fms avg_rtt=%.2fms retransmits=%llu\n",
            cc_algo_name(algo), cc.peak_cwnd, min_rtt_ms, avg_rtt_ms,
            (unsigned long long)total_retx);
