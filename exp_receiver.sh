@@ -5,7 +5,7 @@ set -u
 # Editable Receiver Config
 # ============================
 PORT=8086
-OUT_FILE="/tmp/exp_out.bin"
+OUT_FILE="/home/vithurshan/Documents/quic/exp_out.iso"
 
 TCP_RUNS=3
 ALGS=(newreno cubic bbr)

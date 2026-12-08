@@ -54,12 +54,15 @@ const char *cc_algo_name(CcAlgo algo) {
     }
 }
 
-void cc_init(CongestionController *cc, CcAlgo algo, uint32_t max_window, uint64_t now_us) {
+void cc_init_config(CongestionController *cc, CcAlgo algo,
+                    uint32_t max_window, uint32_t initial_cwnd,
+                    uint32_t rto_min_ms, uint32_t rto_max_ms,
+                    bool pacing_enabled, uint64_t now_us) {
     memset(cc, 0, sizeof(*cc));
     cc->algo = algo;
     cc->max_cwnd = (double)max_window;
-    /* Start at min(max_window, 20) to avoid 5ms startup stall when ACK_EVERY_N=16 */
-    cc->cwnd = (cc->max_cwnd < 20.0) ? cc->max_cwnd : 20.0;
+    double init_w = (double)initial_cwnd;
+    cc->cwnd = (cc->max_cwnd < init_w) ? cc->max_cwnd : init_w;
     if (cc->cwnd < MIN_CWND) {
         cc->cwnd = MIN_CWND;
     }
@@ -70,13 +73,20 @@ void cc_init(CongestionController *cc, CcAlgo algo, uint32_t max_window, uint64_
     cc->srtt_us = 20000;
     cc->rttvar_us = 10000;
     cc->min_rtt_us = UINT64_MAX;
-    cc->rto_us = 100000;
+    cc->rto_min_us = (uint64_t)rto_min_ms * 1000ULL;
+    cc->rto_max_us = (uint64_t)rto_max_ms * 1000ULL;
+    cc->rto_us = clamp_u64(100000ULL, cc->rto_min_us, cc->rto_max_us);
+    cc->pacing_enabled = pacing_enabled;
 
     cc->bbr_mode = BBR_STARTUP;
     cc->pacing_gain = 2.89;
     cc->bbr_round_start_us = now_us;
     cc->bbr_cycle_stamp_us = now_us;
     cc->bbr_min_rtt_stamp_us = now_us;
+}
+
+void cc_init(CongestionController *cc, CcAlgo algo, uint32_t max_window, uint64_t now_us) {
+    cc_init_config(cc, algo, max_window, 20, 20, 1000, true, now_us);
 }
 
 static void update_bbr(CongestionController *cc, uint32_t newly_acked,
@@ -200,7 +210,8 @@ void cc_on_ack(CongestionController *cc, uint32_t newly_acked,
             cc->srtt_us = (7 * cc->srtt_us + rtt_us) / 8;
         }
         uint64_t var_term = (4 * cc->rttvar_us > 1000ULL) ? (4 * cc->rttvar_us) : 1000ULL;
-        cc->rto_us = clamp_u64(cc->srtt_us + var_term + 5000ULL, 20000ULL, 1000000ULL);
+        cc->rto_us = clamp_u64(cc->srtt_us + var_term + 5000ULL,
+                               cc->rto_min_us, cc->rto_max_us);
 
         cc->rtt_sum_us += rtt_us;
         cc->rtt_samples++;
@@ -283,7 +294,7 @@ void cc_on_loss(CongestionController *cc, uint32_t next_seq, uint64_t now_us) {
 }
 
 uint64_t cc_pacing_interval_us(const CongestionController *cc) {
-    if (cc->srtt_us < 200) {
+    if (!cc->pacing_enabled || cc->srtt_us < 200) {
         return 0;
     }
     if (cc->algo == CC_BBR && cc->btl_bw_pps > 0.0) {

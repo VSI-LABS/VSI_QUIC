@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "bench_util.h"
+#include "config.h"
 #include "protocol_v2.h"
 
 #include <arpa/inet.h>
@@ -89,16 +90,61 @@ static void send_sack(int sockfd, const struct sockaddr_in *client_addr,
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 2 || argc > 5) {
-        fprintf(stderr, "Usage: %s <output_file> [port] [max_window] [ack_every_n]\n",
-                argv[0]);
+    if (argc < 2) {
+        fprintf(stderr,
+                "Usage:\n"
+                "  %s <output_file> [--config cc_config.json] [--profile name]\n"
+                "  %s <output_file> [port] [max_window] [ack_every_n]\n",
+                argv[0], argv[0]);
         return 1;
     }
 
     const char *output_path = argv[1];
-    int port = (argc >= 3) ? atoi(argv[2]) : DEFAULT_PORT;
-    int win_arg = (argc >= 4) ? atoi(argv[3]) : DEFAULT_MAX_WINDOW;
-    int ack_arg = (argc == 5) ? atoi(argv[4]) : DEFAULT_ACK_EVERY;
+    const char *config_path = NULL;
+    const char *profile_name = NULL;
+    const char *pos_port = NULL;
+    const char *pos_win = NULL;
+    const char *pos_ack = NULL;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 && (i + 1) < argc) {
+            config_path = argv[++i];
+        } else if (strcmp(argv[i], "--profile") == 0 && (i + 1) < argc) {
+            profile_name = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        } else if (pos_port == NULL) {
+            pos_port = argv[i];
+        } else if (pos_win == NULL) {
+            pos_win = argv[i];
+        } else if (pos_ack == NULL) {
+            pos_ack = argv[i];
+        } else {
+            fprintf(stderr, "Unexpected argument: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    CcConfig cfg;
+    cc_config_defaults(&cfg);
+
+    if (config_path != NULL) {
+        if (cc_config_load(config_path, profile_name, &cfg) < 0) {
+            return 1;
+        }
+    } else if (access("cc_config.json", R_OK) == 0) {
+        if (cc_config_load("cc_config.json", profile_name, &cfg) < 0) {
+            return 1;
+        }
+    } else if (profile_name != NULL) {
+        fprintf(stderr, "--profile specified but cc_config.json not found\n");
+        return 1;
+    }
+
+    int port = (pos_port != NULL) ? atoi(pos_port) : DEFAULT_PORT;
+    int win_arg = (pos_win != NULL) ? atoi(pos_win) : (int)cfg.max_window;
+    int ack_arg = (pos_ack != NULL) ? atoi(pos_ack) : (int)cfg.ack_every_n;
 
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "Invalid port: %d\n", port);
@@ -132,7 +178,7 @@ int main(int argc, char *argv[]) {
     int reuse = 1;
     setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
-    int buf_sz = UDP_BUF_SIZE;
+    int buf_sz = (int)(cfg.socket_buf_kb * 1024U);
     setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
     setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
 
@@ -149,8 +195,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("Listening on UDP port %d (v3, max_window=%u, ack_every=%u), writing to %s\n",
-           port, max_window, ack_every_n, output_path);
+    printf("Listening on UDP port %d (v3, profile=%s, max_window=%u, ack_every=%u), writing to %s\n",
+           port, cfg.profile_name, max_window, ack_every_n, output_path);
 
     RecvSlot *slots = calloc(max_window, sizeof(RecvSlot));
     if (slots == NULL) {

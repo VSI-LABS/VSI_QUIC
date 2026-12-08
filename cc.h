@@ -30,6 +30,9 @@ typedef struct {
     uint64_t rttvar_us;
     uint64_t min_rtt_us;
     uint64_t rto_us;
+    uint64_t rto_min_us;
+    uint64_t rto_max_us;
+    bool     pacing_enabled;
     uint64_t rtt_sum_us;
     uint64_t rtt_samples;
 
@@ -68,6 +71,10 @@ int         cc_parse_algo(const char *name, CcAlgo *out);
 const char *cc_algo_name(CcAlgo algo);
 
 void     cc_init(CongestionController *cc, CcAlgo algo, uint32_t max_window, uint64_t now_us);
+void     cc_init_config(CongestionController *cc, CcAlgo algo,
+                          uint32_t max_window, uint32_t initial_cwnd,
+                          uint32_t rto_min_ms, uint32_t rto_max_ms,
+                          bool pacing_enabled, uint64_t now_us);
 void     cc_on_ack(CongestionController *cc, uint32_t newly_acked,
                    uint32_t base_seq, uint64_t rtt_us,
                    uint32_t in_flight, uint64_t now_us);

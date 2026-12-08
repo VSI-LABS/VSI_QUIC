@@ -2,6 +2,7 @@
 
 #include "bench_util.h"
 #include "cc.h"
+#include "config.h"
 #include "protocol_v2.h"
 
 #include <arpa/inet.h>
@@ -141,34 +142,81 @@ static int send_fin_and_wait(int sockfd, const struct sockaddr_in *serv_addr,
 }
 
 int main(int argc, char *argv[]) {
-    if (argc != 5 && argc != 6) {
+    if (argc < 4) {
         fprintf(stderr,
-                "Usage: %s <receiver_ip> <port> <input_file> <cc_algo> [max_window]\n"
+                "Usage:\n"
+                "  %s <receiver_ip> <port> <input_file> [--config cc_config.json] [--profile name]\n"
+                "  %s <receiver_ip> <port> <input_file> <cc_algo> [max_window]\n"
                 "  cc_algo: newreno | cubic | bbr\n",
-                argv[0]);
+                argv[0], argv[0]);
         return 1;
     }
 
     const char *receiver_ip = argv[1];
     int port = atoi(argv[2]);
     const char *input_path = argv[3];
-    CcAlgo algo;
-    if (cc_parse_algo(argv[4], &algo) < 0) {
-        fprintf(stderr, "Unknown cc_algo '%s' (use: newreno | cubic | bbr)\n",
-                argv[4]);
-        return 1;
-    }
-    int max_win_arg = (argc == 6) ? atoi(argv[5]) : DEFAULT_MAX_WINDOW;
 
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "Invalid port: %s\n", argv[2]);
         return 1;
     }
-    if (max_win_arg < 16 || max_win_arg > 4096) {
-        fprintf(stderr, "Invalid max_window (16..4096): %d\n", max_win_arg);
+
+    const char *config_path = NULL;
+    const char *profile_name = NULL;
+    const char *pos_algo = NULL;
+    const char *pos_win = NULL;
+
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 && (i + 1) < argc) {
+            config_path = argv[++i];
+        } else if (strcmp(argv[i], "--profile") == 0 && (i + 1) < argc) {
+            profile_name = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        } else if (pos_algo == NULL) {
+            pos_algo = argv[i];
+        } else if (pos_win == NULL) {
+            pos_win = argv[i];
+        } else {
+            fprintf(stderr, "Unexpected argument: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    CcConfig cfg;
+    cc_config_defaults(&cfg);
+
+    if (config_path != NULL) {
+        if (cc_config_load(config_path, profile_name, &cfg) < 0) {
+            return 1;
+        }
+    } else if (access("cc_config.json", R_OK) == 0) {
+        if (cc_config_load("cc_config.json", profile_name, &cfg) < 0) {
+            return 1;
+        }
+    } else if (profile_name != NULL) {
+        fprintf(stderr, "--profile specified but cc_config.json not found\n");
         return 1;
     }
-    uint32_t max_window = (uint32_t)max_win_arg;
+
+    if (pos_algo != NULL) {
+        if (cc_parse_algo(pos_algo, &cfg.algo) < 0) {
+            fprintf(stderr, "Unknown cc_algo '%s' (use: newreno | cubic | bbr)\n", pos_algo);
+            return 1;
+        }
+    }
+    if (pos_win != NULL) {
+        int w = atoi(pos_win);
+        if (w < 16 || w > 4096) {
+            fprintf(stderr, "Invalid max_window (16..4096): %d\n", w);
+            return 1;
+        }
+        cfg.max_window = (uint32_t)w;
+    }
+
+    CcAlgo algo = cfg.algo;
+    uint32_t max_window = cfg.max_window;
 
     FILE *fp = fopen(input_path, "rb");
     if (fp == NULL) {
@@ -191,7 +239,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    int buf_sz = UDP_BUF_SIZE;
+    int buf_sz = (int)(cfg.socket_buf_kb * 1024U);
     setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
     setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
 
@@ -216,9 +264,12 @@ int main(int argc, char *argv[]) {
 
     CongestionController cc;
     uint64_t t_init = now_us();
-    cc_init(&cc, algo, max_window, t_init);
+    cc_init_config(&cc, algo, max_window, cfg.initial_cwnd,
+                   cfg.rto_min_ms, cfg.rto_max_ms, cfg.pacing_enabled, t_init);
 
-    printf("[UDP-v3] CC=%s, max_window=%u\n", cc_algo_name(algo), max_window);
+    printf("[UDP-v3] profile=%s algo=%s max_window=%u init_cwnd=%u rto=[%u..%u]ms pacing=%s\n",
+           cfg.profile_name, cc_algo_name(algo), max_window, cfg.initial_cwnd,
+           cfg.rto_min_ms, cfg.rto_max_ms, cfg.pacing_enabled ? "on" : "off");
 
     uint32_t base = 0;
     uint32_t next_seq = 0;
