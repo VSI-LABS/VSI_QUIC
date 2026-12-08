@@ -1,0 +1,16 @@
+{
+  "role": "receiver",
+  "bind_ip": "0.0.0.0",
+  "remote_ip": "192.168.9.2",
+  "port": 8086,
+  "cc_config": "cc_config.json",
+  "profile": "ethernet",
+  "sender": {
+    "input_file": "/media/vithurshan/vithu/bn.zip"
+  },
+  "receiver": {
+    "multi_session": true,
+    "output_dir": "/home/vithurshan/Documents/quic/session_exp_out",
+    "output_file": "/home/vithurshan/Documents/quic/exp_out.bin"
+  }
+}
