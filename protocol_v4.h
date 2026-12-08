@@ -1,5 +1,5 @@
-#ifndef PROTOCOL_V3_H
-#define PROTOCOL_V3_H
+#ifndef PROTOCOL_V4_H
+#define PROTOCOL_V4_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -67,4 +67,4 @@ ssize_t encode_close_v3(uint8_t *out, size_t cap, uint64_t conn_id, uint32_t rea
 
 int     decode_packet_v3(const uint8_t *raw, size_t raw_len, PacketV3 *pkt);
 
-#endif // PROTOCOL_V3_H
+#endif // PROTOCOL_V4_H

@@ -21,7 +21,7 @@ CONCURRENCY_LEVELS=(${CONCURRENCY:-1 2 4 8})
 # ============================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SEND_BIN="${SCRIPT_DIR}/build/udp_sender_v3"
+SEND_BIN="${SCRIPT_DIR}/build/udp_sender_v4"
 CFG_PATH="${SCRIPT_DIR}/${CONFIG_FILE}"
 
 if [[ ! -x "$SEND_BIN" ]]; then

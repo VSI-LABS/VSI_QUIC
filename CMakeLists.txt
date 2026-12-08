@@ -43,8 +43,8 @@ add_executable(udp_sender_v2
 )
 add_executable(udp_receiver_v3
         udp_receiver_v3.c
-        protocol_v3.c
-        protocol_v3.h
+        protocol_v2.c
+        protocol_v2.h
         cc.c
         cc.h
         config.c
@@ -54,8 +54,8 @@ add_executable(udp_receiver_v3
 target_link_libraries(udp_receiver_v3 m)
 add_executable(udp_sender_v3
         udp_sender_v3.c
-        protocol_v3.c
-        protocol_v3.h
+        protocol_v2.c
+        protocol_v2.h
         cc.c
         cc.h
         config.c
@@ -63,3 +63,25 @@ add_executable(udp_sender_v3
         bench_util.h
 )
 target_link_libraries(udp_sender_v3 m)
+add_executable(udp_receiver_v4
+        udp_receiver_v4.c
+        protocol_v4.c
+        protocol_v4.h
+        cc.c
+        cc.h
+        config.c
+        config.h
+        bench_util.h
+)
+target_link_libraries(udp_receiver_v4 m)
+add_executable(udp_sender_v4
+        udp_sender_v4.c
+        protocol_v4.c
+        protocol_v4.h
+        cc.c
+        cc.h
+        config.c
+        config.h
+        bench_util.h
+)
+target_link_libraries(udp_sender_v4 m)

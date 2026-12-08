@@ -2,69 +2,28 @@
 
 #include "bench_util.h"
 #include "config.h"
-#include "protocol_v3.h"
+#include "protocol_v2.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_PORT   8086
-#define FILE_BUF_SZ    (256 * 1024)
-#define POLL_IDLE_MS   5
-#define IDLE_ABORT_US  20000000ULL
-#define DRAIN_TIME_US  2000000ULL
-#define MAX_SESSIONS   16
-
-typedef struct {
-    bool     occupied;
-    uint32_t seq;
-    size_t   len;
-    uint8_t  data[MAX_PAYLOAD_V3];
-} RecvSlot;
-
-typedef enum {
-    SESS_FREE = 0,
-    SESS_ACTIVE = 1,
-    SESS_DRAINING = 2
-} SessionState;
-
-typedef struct {
-    SessionState       state;
-    uint64_t           conn_id;
-    struct sockaddr_in client_addr;
-    socklen_t          client_len;
-    FILE              *fp;
-    uint32_t           max_window;
-    uint32_t           ack_every_n;
-    uint32_t           expected_seq;
-    uint32_t           unacked_count;
-    uint32_t           ooo_count;
-    size_t             total_bytes;
-    RecvSlot          *slots;
-    bool               started;
-    struct timespec    t_start;
-    uint64_t           last_rx_us;
-    uint64_t           drain_until_us;
-    char               out_path[512];
-} Session;
-
-static volatile sig_atomic_t g_stop = 0;
-
-static void handle_sig(int sig) {
-    (void)sig;
-    g_stop = 1;
-}
+#define DEFAULT_PORT       8086
+#define DEFAULT_MAX_WINDOW 512
+#define DEFAULT_ACK_EVERY  16
+#define UDP_BUF_SIZE       (1024 * 1024)
+#define FILE_BUF_SZ        (256 * 1024)
+#define POLL_IDLE_MS       5
+#define IDLE_ABORT_US      20000000ULL
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -72,30 +31,15 @@ static uint64_t now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);
 }
 
-static void sanitize_filename(const char *in, char *out, size_t cap) {
-    if (in == NULL || in[0] == '\0') {
-        snprintf(out, cap, "transfer.bin");
-        return;
-    }
-    const char *base = strrchr(in, '/');
-    base = (base != NULL && base[1] != '\0') ? (base + 1) : in;
-    size_t j = 0;
-    for (size_t i = 0; base[i] != '\0' && j + 1 < cap; i++) {
-        char c = base[i];
-        if (c == '/' || c == '\\' || (c == '.' && base[i + 1] == '.')) {
-            c = '_';
-        }
-        out[j++] = c;
-    }
-    if (j == 0) {
-        snprintf(out, cap, "transfer.bin");
-    } else {
-        out[j] = '\0';
-    }
-}
+typedef struct {
+    bool     occupied;
+    uint32_t seq;
+    size_t   len;
+    uint8_t  data[MAX_PAYLOAD_V2];
+} RecvSlot;
 
 static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t max_window,
-                                 uint32_t expected_seq, SackRangeV3 *ranges) {
+                                 uint32_t expected_seq, SackRange *ranges) {
     uint8_t count = 0;
     bool in_run = false;
     uint32_t run_start = 0;
@@ -113,7 +57,7 @@ static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t max_window,
             }
             run_end = s;
         } else if (in_run) {
-            if (count < MAX_SACK_RANGES_V3) {
+            if (count < MAX_SACK_RANGES) {
                 ranges[count].start = run_start;
                 ranges[count].end = run_end;
                 count++;
@@ -122,7 +66,7 @@ static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t max_window,
         }
     }
 
-    if (in_run && count < MAX_SACK_RANGES_V3) {
+    if (in_run && count < MAX_SACK_RANGES) {
         ranges[count].start = run_start;
         ranges[count].end = run_end;
         count++;
@@ -131,11 +75,11 @@ static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t max_window,
 }
 
 static void send_sack(int sockfd, const struct sockaddr_in *client_addr,
-                      socklen_t addr_len, uint64_t conn_id, uint32_t cum_ack,
-                      const SackRangeV3 *ranges, uint8_t num_ranges) {
-    uint8_t sack_buf[MAX_SACK_PACKET_V3];
-    ssize_t encoded = encode_sack_v3(sack_buf, sizeof(sack_buf),
-                                     conn_id, cum_ack, ranges, num_ranges);
+                      socklen_t addr_len, uint32_t cum_ack,
+                      const SackRange *ranges, uint8_t num_ranges) {
+    uint8_t sack_buf[MAX_SACK_PACKET];
+    ssize_t encoded = encode_sack_v2(sack_buf, sizeof(sack_buf),
+                                     cum_ack, ranges, num_ranges);
     if (encoded < 0) {
         return;
     }
@@ -145,86 +89,24 @@ static void send_sack(int sockfd, const struct sockaddr_in *client_addr,
     }
 }
 
-static void send_hello_ack(int sockfd, const struct sockaddr_in *client_addr,
-                           socklen_t addr_len, uint64_t conn_id,
-                           uint16_t max_window, uint16_t ack_every, uint8_t status) {
-    uint8_t buf[HELLO_ACK_SIZE];
-    ssize_t encoded = encode_hello_ack_v3(buf, sizeof(buf), conn_id,
-                                          max_window, ack_every, status);
-    if (encoded < 0) {
-        return;
-    }
-    if (sendto(sockfd, buf, (size_t)encoded, 0,
-               (const struct sockaddr *)client_addr, addr_len) < 0) {
-        perror("sendto HELLO_ACK failed");
-    }
-}
-
-static void free_session(Session *s) {
-    if (s->fp != NULL) {
-        fclose(s->fp);
-        s->fp = NULL;
-    }
-    if (s->slots != NULL) {
-        free(s->slots);
-        s->slots = NULL;
-    }
-    memset(s, 0, sizeof(*s));
-    s->state = SESS_FREE;
-}
-
-static Session *find_session(Session *sessions, uint64_t conn_id) {
-    for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (sessions[i].state != SESS_FREE && sessions[i].conn_id == conn_id) {
-            return &sessions[i];
-        }
-    }
-    return NULL;
-}
-
-static Session *alloc_session(Session *sessions) {
-    for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (sessions[i].state == SESS_FREE) {
-            return &sessions[i];
-        }
-    }
-    return NULL;
-}
-
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         fprintf(stderr,
                 "Usage:\n"
-                "  %s <output_file> [port] [max_window] [ack_every_n] [--config path] [--profile name]\n"
-                "  %s --dir <output_dir> [port] [max_window] [ack_every_n] [--config path] [--profile name]\n",
+                "  %s <output_file> [--config cc_config.json] [--profile name]\n"
+                "  %s <output_file> [port] [max_window] [ack_every_n]\n",
                 argv[0], argv[0]);
         return 1;
     }
 
-    bool multi_mode = false;
-    const char *output_target = NULL;
-    int arg_idx = 1;
-
-    if (strcmp(argv[1], "--dir") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Missing directory after --dir\n");
-            return 1;
-        }
-        multi_mode = true;
-        output_target = argv[2];
-        arg_idx = 3;
-    } else {
-        output_target = argv[1];
-        arg_idx = 2;
-    }
-
+    const char *output_path = argv[1];
     const char *config_path = NULL;
     const char *profile_name = NULL;
     const char *pos_port = NULL;
     const char *pos_win = NULL;
     const char *pos_ack = NULL;
 
-    for (int i = arg_idx; i < argc; i++) {
+    for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && (i + 1) < argc) {
             config_path = argv[++i];
         } else if (strcmp(argv[i], "--profile") == 0 && (i + 1) < argc) {
@@ -276,22 +158,20 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Invalid ack_every_n (1..%d): %d\n", win_arg, ack_arg);
         return 1;
     }
-    uint32_t cfg_max_window = (uint32_t)win_arg;
-    uint32_t cfg_ack_every = (uint32_t)ack_arg;
+    uint32_t max_window = (uint32_t)win_arg;
+    uint32_t ack_every_n = (uint32_t)ack_arg;
 
-    if (multi_mode) {
-        if (mkdir(output_target, 0755) < 0 && errno != EEXIST) {
-            perror("mkdir output_dir failed");
-            return 1;
-        }
+    FILE *fp = fopen(output_path, "wb");
+    if (fp == NULL) {
+        perror("fopen failed");
+        return 1;
     }
-
-    signal(SIGINT, handle_sig);
-    signal(SIGTERM, handle_sig);
+    setvbuf(fp, NULL, _IOFBF, FILE_BUF_SZ);
 
     int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sockfd < 0) {
         perror("socket creation failed");
+        fclose(fp);
         return 1;
     }
 
@@ -311,65 +191,60 @@ int main(int argc, char *argv[]) {
     if (bind(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
         perror("bind failed");
         close(sockfd);
+        fclose(fp);
         return 1;
     }
 
-    if (multi_mode) {
-        printf("Listening on UDP port %d (v3 multi-session, profile=%s, max_window=%u, ack_every=%u), dir=%s\n",
-               port, cfg.profile_name, cfg_max_window, cfg_ack_every, output_target);
-    } else {
-        printf("Listening on UDP port %d (v3, profile=%s, max_window=%u, ack_every=%u), writing to %s\n",
-               port, cfg.profile_name, cfg_max_window, cfg_ack_every, output_target);
+    printf("Listening on UDP port %d (v3, profile=%s, max_window=%u, ack_every=%u), writing to %s\n",
+           port, cfg.profile_name, max_window, ack_every_n, output_path);
+
+    RecvSlot *slots = calloc(max_window, sizeof(RecvSlot));
+    if (slots == NULL) {
+        perror("calloc slots failed");
+        close(sockfd);
+        fclose(fp);
+        return 1;
     }
-    fflush(stdout);
 
-    Session sessions[MAX_SESSIONS];
-    memset(sessions, 0, sizeof(sessions));
+    uint8_t rx_buf[MAX_PACKET_V2];
+    struct sockaddr_in client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    bool have_client = false;
 
-    uint8_t rx_buf[MAX_PACKET_V3];
-    struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
-    int exit_code = 0;
+    uint32_t expected_seq = 0;
+    uint32_t unacked_count = 0;
+    uint32_t ooo_count = 0;
+    size_t total_bytes = 0;
+    bool started = false;
     bool done = false;
+    uint64_t last_rx_us = 0;
+    struct timespec t_start = {0, 0}, t_end = {0, 0};
 
-    while (!done && !g_stop) {
+    struct pollfd pfd = { .fd = sockfd, .events = POLLIN };
+
+    while (!done) {
         int pr = poll(&pfd, 1, POLL_IDLE_MS);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
             }
             perror("poll failed");
-            exit_code = 1;
             break;
         }
 
-        uint64_t t_now = now_us();
-
         if (pr == 0) {
-            /* Periodic SACK flush, drain expiry, and idle-session sweep */
-            for (int i = 0; i < MAX_SESSIONS; i++) {
-                Session *s = &sessions[i];
-                if (s->state == SESS_ACTIVE) {
-                    if (s->unacked_count > 0) {
-                        SackRangeV3 ranges[MAX_SACK_RANGES_V3];
-                        uint8_t nr = build_sack_ranges(s->slots, s->max_window,
-                                                       s->expected_seq, ranges);
-                        send_sack(sockfd, &s->client_addr, s->client_len,
-                                  s->conn_id, s->expected_seq, ranges, nr);
-                        s->unacked_count = 0;
-                    }
-                    if ((t_now - s->last_rx_us) >= IDLE_ABORT_US) {
-                        fprintf(stderr, "[Session %016llx] Idle timeout (20s); closing\n",
-                                (unsigned long long)s->conn_id);
-                        free_session(s);
-                        if (!multi_mode) {
-                            exit_code = 1;
-                            done = true;
-                            break;
-                        }
-                    }
-                } else if (s->state == SESS_DRAINING && t_now >= s->drain_until_us) {
-                    free_session(s);
-                }
+            if (unacked_count > 0 && have_client) {
+                SackRange ranges[MAX_SACK_RANGES];
+                uint8_t nr = build_sack_ranges(slots, max_window, expected_seq, ranges);
+                send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
+                unacked_count = 0;
+            }
+            if (started && (now_us() - last_rx_us) >= IDLE_ABORT_US) {
+                fprintf(stderr, "Receiver idle timeout after 20s; aborting transfer\n");
+                free(slots);
+                fclose(fp);
+                close(sockfd);
+                return 1;
             }
             continue;
         }
@@ -387,175 +262,60 @@ int main(int argc, char *argv[]) {
                 break;
             }
 
-            PacketV3 pkt;
-            if (decode_packet_v3(rx_buf, (size_t)n, &pkt) < 0 || pkt.conn_id == 0) {
+            PacketV2 pkt;
+            if (decode_packet_v2(rx_buf, (size_t)n, &pkt) < 0) {
                 continue;
             }
 
-            t_now = now_us();
-            Session *s = find_session(sessions, pkt.conn_id);
+            client_addr = src_addr;
+            client_len = src_len;
+            have_client = true;
+            last_rx_us = now_us();
 
-            if (pkt.type == PKT_HELLO) {
-                if (s != NULL) {
-                    /* Duplicate HELLO: idempotently resend HELLO_ACK */
-                    s->client_addr = src_addr;
-                    s->client_len = src_len;
-                    s->last_rx_us = t_now;
-                    send_hello_ack(sockfd, &s->client_addr, s->client_len,
-                                   s->conn_id, (uint16_t)s->max_window,
-                                   (uint16_t)s->ack_every_n, HELLO_OK);
-                    continue;
-                }
-
-                /* In single-file mode, reject if another session is already active */
-                if (!multi_mode) {
-                    bool active_exists = false;
-                    for (int i = 0; i < MAX_SESSIONS; i++) {
-                        if (sessions[i].state == SESS_ACTIVE) {
-                            active_exists = true;
-                            break;
-                        }
-                    }
-                    if (active_exists) {
-                        send_hello_ack(sockfd, &src_addr, src_len, pkt.conn_id, 0, 0, HELLO_BUSY);
-                        continue;
-                    }
-                }
-
-                Session *ns = alloc_session(sessions);
-                if (ns == NULL) {
-                    send_hello_ack(sockfd, &src_addr, src_len, pkt.conn_id, 0, 0, HELLO_BUSY);
-                    continue;
-                }
-
-                uint32_t agreed_win = (pkt.max_window >= 16 && pkt.max_window < cfg_max_window)
-                                          ? pkt.max_window
-                                          : cfg_max_window;
-
-                memset(ns, 0, sizeof(*ns));
-                if (multi_mode) {
-                    char safe_name[MAX_FILENAME_V3 + 1];
-                    sanitize_filename(pkt.filename, safe_name, sizeof(safe_name));
-                    snprintf(ns->out_path, sizeof(ns->out_path), "%s/%016llx_%s",
-                             output_target, (unsigned long long)pkt.conn_id, safe_name);
-                } else {
-                    snprintf(ns->out_path, sizeof(ns->out_path), "%s", output_target);
-                }
-
-                ns->fp = fopen(ns->out_path, "wb");
-                if (ns->fp == NULL) {
-                    perror("fopen session output failed");
-                    send_hello_ack(sockfd, &src_addr, src_len, pkt.conn_id, 0, 0, HELLO_ERR);
-                    continue;
-                }
-                setvbuf(ns->fp, NULL, _IOFBF, FILE_BUF_SZ);
-
-                ns->slots = calloc(agreed_win, sizeof(RecvSlot));
-                if (ns->slots == NULL) {
-                    fclose(ns->fp);
-                    ns->fp = NULL;
-                    send_hello_ack(sockfd, &src_addr, src_len, pkt.conn_id, 0, 0, HELLO_ERR);
-                    continue;
-                }
-
-                ns->state = SESS_ACTIVE;
-                ns->conn_id = pkt.conn_id;
-                ns->client_addr = src_addr;
-                ns->client_len = src_len;
-                ns->max_window = agreed_win;
-                ns->ack_every_n = (cfg_ack_every <= agreed_win) ? cfg_ack_every : agreed_win;
-                ns->last_rx_us = t_now;
-
-                char ip_str[INET_ADDRSTRLEN];
-                inet_ntop(AF_INET, &src_addr.sin_addr, ip_str, sizeof(ip_str));
-                printf("[Session %016llx] Handshake OK from %s:%d -> %s (window=%u, ack_every=%u)\n",
-                       (unsigned long long)ns->conn_id, ip_str, ntohs(src_addr.sin_port),
-                       ns->out_path, ns->max_window, ns->ack_every_n);
-                fflush(stdout);
-
-                send_hello_ack(sockfd, &ns->client_addr, ns->client_len,
-                               ns->conn_id, (uint16_t)ns->max_window,
-                               (uint16_t)ns->ack_every_n, HELLO_OK);
-                continue;
-            }
-
-            if (s == NULL) {
-                /* Unknown / expired conn_id: ignore to prevent stale-session poisoning */
-                continue;
-            }
-
-            /* Connection Migration: update client_addr if source IP or port changed */
-            if (src_addr.sin_addr.s_addr != s->client_addr.sin_addr.s_addr ||
-                src_addr.sin_port != s->client_addr.sin_port) {
-                char new_ip[INET_ADDRSTRLEN];
-                inet_ntop(AF_INET, &src_addr.sin_addr, new_ip, sizeof(new_ip));
-                printf("[Session %016llx] Connection migrated -> %s:%d\n",
-                       (unsigned long long)s->conn_id, new_ip, ntohs(src_addr.sin_port));
-                s->client_addr = src_addr;
-                s->client_len = src_len;
-            }
-            s->last_rx_us = t_now;
-
-            if (s->state == SESS_DRAINING) {
-                if (pkt.type == PKT_FIN_V3) {
-                    send_sack(sockfd, &s->client_addr, s->client_len,
-                              s->conn_id, s->expected_seq + 1, NULL, 0);
-                }
-                continue;
-            }
-
-            if (pkt.type == PKT_DATA_V3) {
-                if (!s->started) {
-                    clock_gettime(CLOCK_MONOTONIC, &s->t_start);
-                    s->started = true;
+            if (pkt.type == PKT_DATA_V2) {
+                if (!started) {
+                    clock_gettime(CLOCK_MONOTONIC, &t_start);
+                    started = true;
                 }
 
                 bool send_sack_now = false;
 
-                if (pkt.seq == s->expected_seq) {
+                if (pkt.seq == expected_seq) {
                     if (pkt.payload_len > 0) {
-                        if (fwrite(pkt.payload, 1, pkt.payload_len, s->fp) != pkt.payload_len) {
+                        if (fwrite(pkt.payload, 1, pkt.payload_len, fp) != pkt.payload_len) {
                             perror("fwrite failed");
-                            free_session(s);
-                            if (!multi_mode) {
-                                exit_code = 1;
-                                done = true;
-                            }
-                            continue;
+                            free(slots);
+                            fclose(fp);
+                            close(sockfd);
+                            return 1;
                         }
-                        s->total_bytes += pkt.payload_len;
+                        total_bytes += pkt.payload_len;
                     }
-                    s->expected_seq++;
-                    s->unacked_count++;
-                    s->ooo_count = 0;
+                    expected_seq++;
+                    unacked_count++;
+                    ooo_count = 0;
 
                     while (true) {
-                        RecvSlot *slot = &s->slots[s->expected_seq % s->max_window];
-                        if (!slot->occupied || slot->seq != s->expected_seq) {
+                        RecvSlot *slot = &slots[expected_seq % max_window];
+                        if (!slot->occupied || slot->seq != expected_seq) {
                             break;
                         }
                         if (slot->len > 0) {
-                            if (fwrite(slot->data, 1, slot->len, s->fp) != slot->len) {
+                            if (fwrite(slot->data, 1, slot->len, fp) != slot->len) {
                                 perror("fwrite failed");
-                                free_session(s);
-                                if (!multi_mode) {
-                                    exit_code = 1;
-                                    done = true;
-                                }
-                                break;
+                                free(slots);
+                                fclose(fp);
+                                close(sockfd);
+                                return 1;
                             }
-                            s->total_bytes += slot->len;
+                            total_bytes += slot->len;
                         }
                         slot->occupied = false;
-                        s->expected_seq++;
-                        s->unacked_count++;
+                        expected_seq++;
+                        unacked_count++;
                     }
-                    if (done) {
-                        continue;
-                    }
-                } else if (pkt.seq > s->expected_seq &&
-                           pkt.seq < s->expected_seq + s->max_window) {
-                    RecvSlot *slot = &s->slots[pkt.seq % s->max_window];
+                } else if (pkt.seq > expected_seq && pkt.seq < expected_seq + max_window) {
+                    RecvSlot *slot = &slots[pkt.seq % max_window];
                     if (!slot->occupied || slot->seq != pkt.seq) {
                         slot->occupied = true;
                         slot->seq = pkt.seq;
@@ -564,79 +324,48 @@ int main(int argc, char *argv[]) {
                             memcpy(slot->data, pkt.payload, pkt.payload_len);
                         }
                     }
-                    s->ooo_count++;
-                    if (s->ooo_count <= 3 || (s->ooo_count % 4) == 0) {
+                    ooo_count++;
+                    if (ooo_count <= 3 || (ooo_count % 4) == 0) {
                         send_sack_now = true;
                     }
-                } else if (pkt.seq < s->expected_seq) {
+                } else if (pkt.seq < expected_seq) {
                     send_sack_now = true;
                 }
 
-                if (send_sack_now || s->unacked_count >= s->ack_every_n) {
-                    SackRangeV3 ranges[MAX_SACK_RANGES_V3];
-                    uint8_t nr = build_sack_ranges(s->slots, s->max_window,
-                                                   s->expected_seq, ranges);
-                    send_sack(sockfd, &s->client_addr, s->client_len,
-                              s->conn_id, s->expected_seq, ranges, nr);
-                    s->unacked_count = 0;
+                if (send_sack_now || unacked_count >= ack_every_n) {
+                    SackRange ranges[MAX_SACK_RANGES];
+                    uint8_t nr = build_sack_ranges(slots, max_window, expected_seq, ranges);
+                    send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
+                    unacked_count = 0;
                 }
-            } else if (pkt.type == PKT_FIN_V3) {
-                if (pkt.seq == s->expected_seq) {
-                    fflush(s->fp);
-                    fclose(s->fp);
-                    s->fp = NULL;
-
+            } else if (pkt.type == PKT_FIN_V2) {
+                if (pkt.seq == expected_seq) {
+                    fflush(fp);
+                    fclose(fp);
+                    /* Send 3 FIN-ACKs spaced 2ms apart so a single drop doesn't fail sender */
                     struct timespec ts_gap = {0, 2000000L};
                     for (int k = 0; k < 3; k++) {
-                        send_sack(sockfd, &s->client_addr, s->client_len,
-                                  s->conn_id, s->expected_seq + 1, NULL, 0);
+                        send_sack(sockfd, &client_addr, client_len, expected_seq + 1, NULL, 0);
                         if (k < 2) {
                             nanosleep(&ts_gap, NULL);
                         }
                     }
-
-                    struct timespec t_end;
                     clock_gettime(CLOCK_MONOTONIC, &t_end);
-                    if (!s->started) {
-                        s->t_start = t_end;
+                    if (!started) {
+                        t_start = t_end;
                     }
-                    char tag[64];
-                    snprintf(tag, sizeof(tag), "UDP-v3:%016llx",
-                             (unsigned long long)s->conn_id);
-                    print_summary(tag, s->total_bytes, elapsed_sec(s->t_start, t_end));
-                    fflush(stdout);
-
-                    if (!multi_mode) {
-                        free_session(s);
-                        done = true;
-                    } else {
-                        free(s->slots);
-                        s->slots = NULL;
-                        s->state = SESS_DRAINING;
-                        s->drain_until_us = now_us() + DRAIN_TIME_US;
-                    }
-                } else {
-                    SackRangeV3 ranges[MAX_SACK_RANGES_V3];
-                    uint8_t nr = build_sack_ranges(s->slots, s->max_window,
-                                                   s->expected_seq, ranges);
-                    send_sack(sockfd, &s->client_addr, s->client_len,
-                              s->conn_id, s->expected_seq, ranges, nr);
-                }
-            } else if (pkt.type == PKT_CLOSE_V3) {
-                free_session(s);
-                if (!multi_mode) {
-                    exit_code = 1;
+                    print_summary("UDP-v3 Receiver", total_bytes, elapsed_sec(t_start, t_end));
                     done = true;
+                } else {
+                    SackRange ranges[MAX_SACK_RANGES];
+                    uint8_t nr = build_sack_ranges(slots, max_window, expected_seq, ranges);
+                    send_sack(sockfd, &client_addr, client_len, expected_seq, ranges, nr);
                 }
             }
         }
     }
 
-    for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (sessions[i].state != SESS_FREE) {
-            free_session(&sessions[i]);
-        }
-    }
+    free(slots);
     close(sockfd);
-    return exit_code;
+    return 0;
 }

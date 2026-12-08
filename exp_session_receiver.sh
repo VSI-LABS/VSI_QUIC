@@ -11,7 +11,7 @@ PROFILE="${PROFILE:-wifi}"
 # ============================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RECV_BIN="${SCRIPT_DIR}/build/udp_receiver_v3"
+RECV_BIN="${SCRIPT_DIR}/build/udp_receiver_v4"
 CFG_PATH="${SCRIPT_DIR}/${CONFIG_FILE}"
 
 if [[ ! -x "$RECV_BIN" ]]; then
