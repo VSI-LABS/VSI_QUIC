@@ -1,6 +1,17 @@
 #ifndef CC_H
 #define CC_H
 
+/* Empirical Profile Tuning Notes (from congestion_m_exp matrix):
+ * - wifi (57.55 MB bn.zip): BBR (max_window=256, ack_every_n=32) reached
+ *   45.36 Mbps @ 47.7 ms avg_rtt (retx=262), beating TCP (32.2-43.8 Mbps @
+ *   105-155 ms avg_rtt) and CUBIC (35.34 Mbps @ 30.8 ms avg_rtt).
+ * - ethernet (1 Gbps Cat6 direct, 6.18 GB ubu.iso): NewReno (max_window=256,
+ *   ack_every_n=16) reached 936.46-946.68 Mbps @ 2.8-4.4 ms avg_rtt (CUBIC
+ *   934.6-937.0 Mbps), beating TCP (920.2-939.9 Mbps @ 4.4-5.3 ms avg_rtt).
+ * - low_latency (1 Gbps Cat6 direct): BBR (max_window=128, ack_every_n=8) held
+ *   0.32 ms avg_rtt (16x lower than TCP) while delivering 696.91 Mbps.
+ */
+
 #include <stdbool.h>
 #include <stdint.h>
 

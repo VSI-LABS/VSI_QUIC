@@ -9,8 +9,7 @@
       "rto_min_ms": 20,
       "rto_max_ms": 1000,
       "socket_buf_kb": 1024,
-      "pacing_enabled": true,
-      "benchmark_note": "Wi-Fi (57.55 MB bn.zip): BBR reached 45.36 Mbps @ 47.7 ms avg_rtt (retx=262), beating TCP (32.2-43.8 Mbps @ 105-155 ms) and CUBIC (35.34 Mbps @ 30.8 ms)."
+      "pacing_enabled": true
     },
     "ethernet": {
       "algo": "newreno",
@@ -20,8 +19,7 @@
       "rto_min_ms": 20,
       "rto_max_ms": 1000,
       "socket_buf_kb": 1024,
-      "pacing_enabled": true,
-      "benchmark_note": "1 Gbps Cat6 Direct (6.18 GB ubu.iso): NewReno hit 936.46-946.68 Mbps @ 2.8-4.4 ms avg_rtt (CUBIC 934.6-937.0 Mbps), beating TCP (920.2-939.9 Mbps @ 4.4-5.3 ms)."
+      "pacing_enabled": true
     },
     "low_latency": {
       "algo": "bbr",
@@ -31,8 +29,7 @@
       "rto_min_ms": 20,
       "rto_max_ms": 1000,
       "socket_buf_kb": 1024,
-      "pacing_enabled": true,
-      "benchmark_note": "1 Gbps Cat6 Direct (6.18 GB ubu.iso): BBR held 0.32 ms avg_rtt (16x lower than TCP) while delivering 696.91 Mbps."
+      "pacing_enabled": true
     }
   }
 }
