@@ -48,8 +48,10 @@ typedef struct {
     uint32_t           max_window;
     uint32_t           ack_every_n;
     uint32_t           expected_seq;
+    uint32_t           max_seq_allowed;
     uint32_t           unacked_count;
     uint32_t           ooo_count;
+    uint32_t           ooo_buffered;
     size_t             total_bytes;
     RecvSlot          *slots;
     bool               started;
@@ -130,18 +132,46 @@ static uint8_t build_sack_ranges(const RecvSlot *slots, uint32_t max_window,
     return count;
 }
 
+static uint32_t compute_max_seq_allowed(const Session *s, bool disk_stalled) {
+    uint32_t free_slots = (s->max_window > s->ooo_buffered)
+                              ? (s->max_window - s->ooo_buffered)
+                              : 0;
+    if (disk_stalled) {
+        uint32_t half = free_slots / 2;
+        free_slots = (half > s->ack_every_n) ? half : s->ack_every_n;
+        if (free_slots > s->max_window) {
+            free_slots = s->max_window;
+        }
+    }
+    return s->expected_seq + free_slots;
+}
+
 static void send_sack(int sockfd, const struct sockaddr_in *client_addr,
                       socklen_t addr_len, uint64_t conn_id, uint32_t cum_ack,
-                      const SackRangeV3 *ranges, uint8_t num_ranges) {
+                      uint32_t max_seq_allowed, const SackRangeV3 *ranges, uint8_t num_ranges) {
     uint8_t sack_buf[MAX_SACK_PACKET_V3];
     ssize_t encoded = encode_sack_v3(sack_buf, sizeof(sack_buf),
-                                     conn_id, cum_ack, ranges, num_ranges);
+                                     conn_id, cum_ack, max_seq_allowed, ranges, num_ranges);
     if (encoded < 0) {
         return;
     }
     if (sendto(sockfd, sack_buf, (size_t)encoded, 0,
                (const struct sockaddr *)client_addr, addr_len) < 0) {
         perror("sendto SACK failed");
+    }
+}
+
+static void send_window_update(int sockfd, const struct sockaddr_in *client_addr,
+                               socklen_t addr_len, uint64_t conn_id,
+                               uint32_t max_seq_allowed) {
+    uint8_t buf[WINDOW_UPDATE_SIZE];
+    ssize_t encoded = encode_window_update_v3(buf, sizeof(buf), conn_id, max_seq_allowed);
+    if (encoded < 0) {
+        return;
+    }
+    if (sendto(sockfd, buf, (size_t)encoded, 0,
+               (const struct sockaddr *)client_addr, addr_len) < 0) {
+        perror("sendto WINDOW_UPDATE failed");
     }
 }
 
@@ -296,9 +326,17 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                         SackRangeV3 ranges[MAX_SACK_RANGES_V3];
                         uint8_t nr = build_sack_ranges(s->slots, s->max_window,
                                                        s->expected_seq, ranges);
+                        s->max_seq_allowed = compute_max_seq_allowed(s, false);
                         send_sack(sockfd, &s->client_addr, s->client_len,
-                                  s->conn_id, s->expected_seq, ranges, nr);
+                                  s->conn_id, s->expected_seq, s->max_seq_allowed, ranges, nr);
                         s->unacked_count = 0;
+                    } else {
+                        uint32_t new_max = compute_max_seq_allowed(s, false);
+                        if (new_max > s->max_seq_allowed) {
+                            s->max_seq_allowed = new_max;
+                            send_window_update(sockfd, &s->client_addr, s->client_len,
+                                               s->conn_id, s->max_seq_allowed);
+                        }
                     }
                     if ((t_now - s->last_rx_us) >= IDLE_ABORT_US) {
                         fprintf(stderr, "[Session %016llx] Idle timeout (20s); closing\n",
@@ -407,6 +445,8 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                 ns->client_len = src_len;
                 ns->max_window = agreed_win;
                 ns->ack_every_n = (cfg_ack_every <= agreed_win) ? cfg_ack_every : agreed_win;
+                ns->max_seq_allowed = agreed_win;
+                ns->ooo_buffered = 0;
                 ns->last_rx_us = t_now;
 
                 char ip_str[INET_ADDRSTRLEN];
@@ -442,8 +482,16 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
             if (s->state == SESS_DRAINING) {
                 if (pkt.type == PKT_FIN_V3) {
                     send_sack(sockfd, &s->client_addr, s->client_len,
-                              s->conn_id, s->expected_seq + 1, NULL, 0);
+                              s->conn_id, s->expected_seq + 1,
+                              s->expected_seq + s->max_window, NULL, 0);
                 }
+                continue;
+            }
+
+            if (pkt.type == PKT_WINDOW_UPDATE) {
+                s->max_seq_allowed = compute_max_seq_allowed(s, false);
+                send_window_update(sockfd, &s->client_addr, s->client_len,
+                                   s->conn_id, s->max_seq_allowed);
                 continue;
             }
 
@@ -454,9 +502,11 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                 }
 
                 bool send_sack_now = false;
+                bool disk_stalled = false;
 
                 if (pkt.seq == s->expected_seq) {
                     if (pkt.payload_len > 0) {
+                        uint64_t wr0 = now_us();
                         if (fwrite(pkt.payload, 1, pkt.payload_len, s->fp) != pkt.payload_len) {
                             perror("fwrite failed");
                             free_session(s);
@@ -465,6 +515,9 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                                 done = true;
                             }
                             continue;
+                        }
+                        if ((now_us() - wr0) >= 5000ULL) {
+                            disk_stalled = true;
                         }
                         s->total_bytes += pkt.payload_len;
                     }
@@ -478,6 +531,7 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                             break;
                         }
                         if (slot->len > 0) {
+                            uint64_t wr0 = now_us();
                             if (fwrite(slot->data, 1, slot->len, s->fp) != slot->len) {
                                 perror("fwrite failed");
                                 free_session(s);
@@ -487,9 +541,15 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                                 }
                                 break;
                             }
+                            if ((now_us() - wr0) >= 5000ULL) {
+                                disk_stalled = true;
+                            }
                             s->total_bytes += slot->len;
                         }
                         slot->occupied = false;
+                        if (s->ooo_buffered > 0) {
+                            s->ooo_buffered--;
+                        }
                         s->expected_seq++;
                         s->unacked_count++;
                     }
@@ -500,6 +560,9 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                            pkt.seq < s->expected_seq + s->max_window) {
                     RecvSlot *slot = &s->slots[pkt.seq % s->max_window];
                     if (!slot->occupied || slot->seq != pkt.seq) {
+                        if (!slot->occupied) {
+                            s->ooo_buffered++;
+                        }
                         slot->occupied = true;
                         slot->seq = pkt.seq;
                         slot->len = pkt.payload_len;
@@ -519,8 +582,9 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                     SackRangeV3 ranges[MAX_SACK_RANGES_V3];
                     uint8_t nr = build_sack_ranges(s->slots, s->max_window,
                                                    s->expected_seq, ranges);
+                    s->max_seq_allowed = compute_max_seq_allowed(s, disk_stalled);
                     send_sack(sockfd, &s->client_addr, s->client_len,
-                              s->conn_id, s->expected_seq, ranges, nr);
+                              s->conn_id, s->expected_seq, s->max_seq_allowed, ranges, nr);
                     s->unacked_count = 0;
                 }
             } else if (pkt.type == PKT_FIN_V3) {
@@ -532,7 +596,8 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                     struct timespec ts_gap = {0, 2000000L};
                     for (int k = 0; k < 3; k++) {
                         send_sack(sockfd, &s->client_addr, s->client_len,
-                                  s->conn_id, s->expected_seq + 1, NULL, 0);
+                                  s->conn_id, s->expected_seq + 1,
+                                  s->expected_seq + s->max_window, NULL, 0);
                         if (k < 2) {
                             nanosleep(&ts_gap, NULL);
                         }
@@ -562,8 +627,9 @@ int vsi_receiver_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
                     SackRangeV3 ranges[MAX_SACK_RANGES_V3];
                     uint8_t nr = build_sack_ranges(s->slots, s->max_window,
                                                    s->expected_seq, ranges);
+                    s->max_seq_allowed = compute_max_seq_allowed(s, false);
                     send_sack(sockfd, &s->client_addr, s->client_len,
-                              s->conn_id, s->expected_seq, ranges, nr);
+                              s->conn_id, s->expected_seq, s->max_seq_allowed, ranges, nr);
                 }
             } else if (pkt.type == PKT_CLOSE_V3) {
                 free_session(s);

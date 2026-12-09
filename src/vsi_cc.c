@@ -83,6 +83,14 @@ void cc_init_config(CongestionController *cc, CcAlgo algo,
     cc->bbr_round_start_us = now_us;
     cc->bbr_cycle_stamp_us = now_us;
     cc->bbr_min_rtt_stamp_us = now_us;
+    cc->ack_every_n = 16;
+}
+
+void cc_set_ack_every(CongestionController *cc, uint32_t ack_every_n) {
+    if (cc == NULL) {
+        return;
+    }
+    cc->ack_every_n = (ack_every_n >= 1) ? ack_every_n : 1;
 }
 
 void cc_init(CongestionController *cc, CcAlgo algo, uint32_t max_window, uint64_t now_us) {
@@ -102,7 +110,11 @@ static void update_bbr(CongestionController *cc, uint32_t newly_acked,
             max_burst = cc->extra_acked_samples[i];
         }
     }
-    cc->extra_acked = max_burst;
+    uint32_t extra_cap = cc->ack_every_n * 2;
+    if (extra_cap < 16) {
+        extra_cap = 16;
+    }
+    cc->extra_acked = (max_burst > extra_cap) ? extra_cap : max_burst;
 
     cc->bbr_delivered_in_round += newly_acked;
 
@@ -144,7 +156,11 @@ static void update_bbr(CongestionController *cc, uint32_t newly_acked,
 
     uint64_t rtt_ref = (cc->min_rtt_us != UINT64_MAX) ? cc->min_rtt_us : rtt_us;
     uint64_t cycle_period = (rtt_ref > round_target) ? rtt_ref : round_target;
-    double bdp = (cc->btl_bw_pps * (double)rtt_ref) / 1e6;
+    uint64_t bdp_rtt = rtt_ref;
+    if (bdp_rtt < 1000ULL && cc->btl_bw_pps > 30000.0 && cc->srtt_us > bdp_rtt) {
+        bdp_rtt = cc->srtt_us;
+    }
+    double bdp = (cc->btl_bw_pps * (double)bdp_rtt) / 1e6;
     if (bdp < 10.0) {
         bdp = 10.0;
     }
@@ -177,12 +193,13 @@ static void update_bbr(CongestionController *cc, uint32_t newly_acked,
     }
 
     if (cc->bbr_mode == BBR_PROBE_RTT) {
-        cc->cwnd = MIN_CWND;
+        double probe_cwnd = fmax(MIN_CWND, (double)cc->ack_every_n);
+        cc->cwnd = fmin(probe_cwnd, cc->max_cwnd);
     } else if (cc->bbr_mode == BBR_STARTUP) {
         cc->cwnd += (double)newly_acked;
     } else {
         double cwnd_gain = (cc->pacing_gain > 1.0) ? 2.25 : 2.0;
-        double target = cwnd_gain * bdp + 2.0 * (double)cc->extra_acked;
+        double target = cwnd_gain * bdp + (double)cc->extra_acked;
         if (target < 20.0) {
             target = 20.0;
         }
@@ -299,6 +316,9 @@ uint64_t cc_pacing_interval_us(const CongestionController *cc) {
     }
     if (cc->algo == CC_BBR && cc->btl_bw_pps > 0.0) {
         double rate = cc->pacing_gain * cc->btl_bw_pps;
+        if (rate > 50000.0) {
+            return 0;
+        }
         if (rate > 1.0) {
             return (uint64_t)(1e6 / rate);
         }
@@ -309,7 +329,8 @@ uint64_t cc_pacing_interval_us(const CongestionController *cc) {
     if (denom < 1.0) {
         denom = 1.0;
     }
-    return (uint64_t)((double)cc->srtt_us / denom);
+    uint64_t interval = (uint64_t)((double)cc->srtt_us / denom);
+    return (interval < 20ULL) ? 0 : interval;
 }
 
 uint32_t cc_effective_window(const CongestionController *cc) {

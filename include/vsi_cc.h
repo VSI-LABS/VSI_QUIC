@@ -76,6 +76,7 @@ typedef struct {
     uint32_t extra_acked_samples[10];
     int      extra_acked_idx;
     uint32_t extra_acked;
+    uint32_t ack_every_n;
 } CongestionController;
 
 int         cc_parse_algo(const char *name, CcAlgo *out);
@@ -86,6 +87,7 @@ void     cc_init_config(CongestionController *cc, CcAlgo algo,
                           uint32_t max_window, uint32_t initial_cwnd,
                           uint32_t rto_min_ms, uint32_t rto_max_ms,
                           bool pacing_enabled, uint64_t now_us);
+void     cc_set_ack_every(CongestionController *cc, uint32_t ack_every_n);
 void     cc_on_ack(CongestionController *cc, uint32_t newly_acked,
                    uint32_t base_seq, uint64_t rtt_us,
                    uint32_t in_flight, uint64_t now_us);

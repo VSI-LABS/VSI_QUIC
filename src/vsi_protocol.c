@@ -101,7 +101,7 @@ ssize_t encode_data_v3(uint8_t *out, size_t cap, uint64_t conn_id, uint32_t seq,
 }
 
 ssize_t encode_sack_v3(uint8_t *out, size_t cap, uint64_t conn_id, uint32_t cum_ack,
-                       const SackRangeV3 *ranges, uint8_t num_ranges) {
+                       uint32_t max_seq_allowed, const SackRangeV3 *ranges, uint8_t num_ranges) {
     if (out == NULL || num_ranges > MAX_SACK_RANGES_V3) {
         return -1;
     }
@@ -114,7 +114,8 @@ ssize_t encode_sack_v3(uint8_t *out, size_t cap, uint64_t conn_id, uint32_t cum_
     }
 
     write_header_v3(out, PKT_SACK_V3, conn_id, cum_ack);
-    out[13] = num_ranges;
+    write_u32_be(out + 13, max_seq_allowed);
+    out[17] = num_ranges;
 
     size_t off = SACK_HEADER_V3;
     for (uint8_t i = 0; i < num_ranges; i++) {
@@ -123,6 +124,16 @@ ssize_t encode_sack_v3(uint8_t *out, size_t cap, uint64_t conn_id, uint32_t cum_
         off += 8;
     }
     return (ssize_t)total;
+}
+
+ssize_t encode_window_update_v3(uint8_t *out, size_t cap, uint64_t conn_id,
+                                uint32_t max_seq_allowed) {
+    if (out == NULL || cap < WINDOW_UPDATE_SIZE) {
+        return -1;
+    }
+    write_header_v3(out, PKT_WINDOW_UPDATE, conn_id, 0);
+    write_u32_be(out + 13, max_seq_allowed);
+    return WINDOW_UPDATE_SIZE;
 }
 
 ssize_t encode_fin_v3(uint8_t *out, size_t cap, uint64_t conn_id, uint32_t seq) {
@@ -188,7 +199,8 @@ int decode_packet_v3(const uint8_t *raw, size_t raw_len, PacketV3 *pkt) {
             if (raw_len < SACK_HEADER_V3) {
                 return -1;
             }
-            uint8_t nr = raw[13];
+            pkt->max_seq_allowed = read_u32_be(raw + 13);
+            uint8_t nr = raw[17];
             if (nr > MAX_SACK_RANGES_V3 || raw_len != SACK_HEADER_V3 + (size_t)nr * 8) {
                 return -1;
             }
@@ -201,6 +213,13 @@ int decode_packet_v3(const uint8_t *raw, size_t raw_len, PacketV3 *pkt) {
             }
             return 0;
         }
+
+        case PKT_WINDOW_UPDATE:
+            if (raw_len != WINDOW_UPDATE_SIZE) {
+                return -1;
+            }
+            pkt->max_seq_allowed = read_u32_be(raw + 13);
+            return 0;
 
         case PKT_FIN_V3:
         case PKT_CLOSE_V3:

@@ -321,6 +321,7 @@ int vsi_sender_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
     uint64_t t_init = now_us();
     cc_init_config(&cc, algo, max_window, cfg.initial_cwnd,
                    cfg.rto_min_ms, cfg.rto_max_ms, cfg.pacing_enabled, t_init);
+    cc_set_ack_every(&cc, agreed_ack_every);
     cc_on_ack(&cc, 0, 0, hs_rtt_us, 0, t_init);
 
     printf("[VSI-QUIC] conn_id=%016llx profile=%s algo=%s max_window=%u ack_every=%u hs_rtt=%.2fms pacing=%s\n",
@@ -338,6 +339,8 @@ int vsi_sender_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
     int last_pct = -1;
     uint64_t next_send_us = t_init;
     uint64_t last_rto_scan_us = t_init;
+    uint32_t peer_max_seq = max_window;
+    uint64_t last_win_probe_us = t_init;
 
     struct timespec t_start, t_end;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
@@ -349,9 +352,10 @@ int vsi_sender_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
         uint64_t t_now = now_us();
         uint32_t eff_win = cc_effective_window(&cc);
 
-        /* 1. Fill window: respect both receive-window (next_seq - base < max_window)
+        /* 1. Fill window: respect receive-window, flow-control credit (peer_max_seq),
          *    and congestion-window (packets_in_flight < eff_win), paced by CC. */
         while (!eof_reached && (next_seq - base) < max_window &&
+               next_seq < peer_max_seq &&
                packets_in_flight < eff_win) {
             t_now = now_us();
             if (t_now < next_send_us) {
@@ -394,10 +398,24 @@ int vsi_sender_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
             }
         }
 
+        /* Zero-window probe if receiver paused credit and nothing is in flight */
+        t_now = now_us();
+        if (!eof_reached && packets_in_flight == 0 && next_seq >= peer_max_seq &&
+            (t_now - last_win_probe_us) >= 200000ULL) {
+            uint8_t probe_buf[WINDOW_UPDATE_SIZE];
+            ssize_t plen = encode_window_update_v3(probe_buf, sizeof(probe_buf), conn_id, 0);
+            if (plen > 0) {
+                sendto(sockfd, probe_buf, (size_t)plen, 0,
+                       (const struct sockaddr *)&serv_addr, sizeof(serv_addr));
+            }
+            last_win_probe_us = t_now;
+        }
+
         /* 2. Compute poll timeout without stalling sub-ms pacing */
         int timeout_ms = 5;
         t_now = now_us();
         if (!eof_reached && (next_seq - base) < max_window &&
+            next_seq < peer_max_seq &&
             packets_in_flight < eff_win) {
             if (t_now >= next_send_us || (next_send_us - t_now) < 1000ULL) {
                 timeout_ms = 0;
@@ -421,8 +439,20 @@ int vsi_sender_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
 
                 PacketV3 pkt;
                 if (decode_packet_v3(rx_buf, (size_t)n, &pkt) < 0 ||
-                    pkt.conn_id != conn_id || pkt.type != PKT_SACK_V3) {
+                    pkt.conn_id != conn_id) {
                     continue;
+                }
+                if (pkt.type == PKT_WINDOW_UPDATE) {
+                    if (pkt.max_seq_allowed > peer_max_seq) {
+                        peer_max_seq = pkt.max_seq_allowed;
+                    }
+                    continue;
+                }
+                if (pkt.type != PKT_SACK_V3) {
+                    continue;
+                }
+                if (pkt.max_seq_allowed > peer_max_seq) {
+                    peer_max_seq = pkt.max_seq_allowed;
                 }
 
                 uint64_t rx_now = now_us();
@@ -500,7 +530,7 @@ int vsi_sender_run(const VsiAppConfig *app, const CcConfig *cc_cfg) {
 
                 /* SACK hole detection across base .. largest_acked */
                 if (has_largest && largest_acked > base) {
-                    uint64_t first_thresh = cc.srtt_us / 2;
+                    uint64_t first_thresh = (cc.srtt_us / 2) + (2 * cc.rttvar_us);
                     if (first_thresh < 2000ULL) {
                         first_thresh = 2000ULL;
                     }
